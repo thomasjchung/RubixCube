@@ -5,13 +5,22 @@ export type PadState = "off" | "on" | "ready";
 
 export interface Overlay {
   /** detected (or guide) face: corners and 9 sticker centers as raw-frame fractions, with live colors */
-  face?: { corners: Point[]; centers: Point[]; colors?: (string | null)[]; dashed?: boolean } | null;
+  face?: FaceOverlay | null;
+  /** other faces seen around the main one (drawn fainter) */
+  sides?: FaceOverlay[];
   /** rectangular pads, in displayed coordinates */
   pads?: { pad: Pad; state: PadState; editable?: boolean }[];
   /** circular "wherever your hands rested" pads, in displayed coordinates; radius as a fraction of height */
   rest?: { at: Point; r: number; state: PadState }[];
   /** palm centers in displayed coordinates */
   palms?: Point[];
+}
+
+export interface FaceOverlay {
+  corners: Point[];
+  centers: Point[];
+  colors?: (string | null)[];
+  dashed?: boolean;
 }
 
 export type PointerKind = "down" | "move" | "up";
@@ -44,7 +53,8 @@ export function CameraStage({ stream, onFrame, onPointer }: Props) {
       raf = requestAnimationFrame(loop);
       if (v.readyState < 2) return;
       const ov = cb.current(v, now) || {};
-      draw(canvas.current!, v, ov);
+      // The frame callback can end the step (e.g. the last auto-capture), unmounting the canvas.
+      if (canvas.current) draw(canvas.current, v, ov);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
@@ -78,37 +88,8 @@ function draw(c: HTMLCanvasElement, v: HTMLVideoElement, ov: Overlay) {
   // The canvas is mirrored with CSS like the video: draw faces in raw coordinates and convert
   // displayed coordinates with x -> 1 - x.
 
-  if (ov.face) {
-    const { corners, centers, colors, dashed } = ov.face;
-    const px = (p: Point) => [p.x * w, p.y * h] as const;
-    // Points along the face's edges, for the inner grid lines (corners: TL, TR, BR, BL).
-    const lerp = (a: Point, b: Point, t: number): Point => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-    const [tl, tr, br, bl] = corners;
-    ctx.lineWidth = lw;
-    ctx.setLineDash(dashed ? [10, 8] : []);
-    ctx.strokeStyle = dashed ? "rgba(255,255,255,.55)" : "#a78bfa";
-    ctx.beginPath();
-    for (let k = 0; k <= 3; k++) {
-      const t = k / 3;
-      ctx.moveTo(...px(lerp(tl, tr, t)));
-      ctx.lineTo(...px(lerp(bl, br, t)));
-      ctx.moveTo(...px(lerp(tl, bl, t)));
-      ctx.lineTo(...px(lerp(tr, br, t)));
-    }
-    ctx.stroke();
-    ctx.setLineDash([]);
-    const cell = Math.hypot((tr.x - tl.x) * w, (tr.y - tl.y) * h) / 3;
-    centers.forEach((c, k) => {
-      const fill = colors?.[k];
-      if (!fill) return;
-      const p = cell * 0.36;
-      const [x, y] = px(c);
-      ctx.fillStyle = fill;
-      ctx.fillRect(x - p / 2, y - p / 2, p, p);
-      ctx.strokeStyle = "#000";
-      ctx.strokeRect(x - p / 2, y - p / 2, p, p);
-    });
-  }
+  for (const f of ov.sides ?? []) drawFace(ctx, f, w, h, lw, true);
+  if (ov.face) drawFace(ctx, ov.face, w, h, lw, false);
 
   for (const { pad, state, editable } of ov.pads ?? []) {
     const rx = (1 - pad.x - pad.w) * w;
@@ -149,4 +130,38 @@ function draw(c: HTMLCanvasElement, v: HTMLVideoElement, ov: Overlay) {
     ctx.arc((1 - p.x) * w, p.y * h, Math.max(8, w / 90), 0, Math.PI * 2);
     ctx.fill();
   }
+}
+
+function drawFace(ctx: CanvasRenderingContext2D, f: FaceOverlay, w: number, h: number, lw: number, faint: boolean) {
+  const { corners, centers, colors, dashed } = f;
+  const px = (p: Point) => [p.x * w, p.y * h] as const;
+  // Points along the face's edges, for the inner grid lines (corners: TL, TR, BR, BL).
+  const lerp = (a: Point, b: Point, t: number): Point => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+  const [tl, tr, br, bl] = corners;
+  ctx.globalAlpha = faint ? 0.55 : 1;
+  ctx.lineWidth = faint ? lw * 0.6 : lw;
+  ctx.setLineDash(dashed ? [10, 8] : []);
+  ctx.strokeStyle = dashed ? "rgba(255,255,255,.55)" : "#a78bfa";
+  ctx.beginPath();
+  for (let k = 0; k <= 3; k++) {
+    const t = k / 3;
+    ctx.moveTo(...px(lerp(tl, tr, t)));
+    ctx.lineTo(...px(lerp(bl, br, t)));
+    ctx.moveTo(...px(lerp(tl, bl, t)));
+    ctx.lineTo(...px(lerp(tr, br, t)));
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const cell = Math.hypot((tr.x - tl.x) * w, (tr.y - tl.y) * h) / 3;
+  centers.forEach((c, k) => {
+    const fill = colors?.[k];
+    if (!fill) return;
+    const p = cell * 0.36;
+    const [x, y] = px(c);
+    ctx.fillStyle = fill;
+    ctx.fillRect(x - p / 2, y - p / 2, p, p);
+    ctx.strokeStyle = "#000";
+    ctx.strokeRect(x - p / 2, y - p / 2, p, p);
+  });
+  ctx.globalAlpha = 1;
 }

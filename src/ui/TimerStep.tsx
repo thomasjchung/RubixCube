@@ -69,6 +69,10 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     smartMoves: [] as TimedMove[],
     lastKey: "",
     stableCount: 0,
+    lastFull: "",
+    fullCount: 0,
+    /** center color of the face currently treated as the front (-1 = none yet) */
+    frontColor: -1,
     drag: null as null | { pad: number; resize: boolean; dx: number; dy: number },
   });
 
@@ -96,6 +100,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     st.tracker = source === "camera" ? new MoveTracker(start) : null;
     st.smartMoves = [];
     st.lastKey = "";
+    st.lastFull = "";
     setLive([]);
   };
 
@@ -209,13 +214,19 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
 
     // Camera move tracking: find the cube wherever it is (searching near the hands first).
     let face: Overlay["face"] = null;
+    let sideFaces: Overlay["sides"] = [];
     if (source === "camera") {
-      const img = grabFrame(v, 480);
+      const cal = means ?? DEFAULT_MEANS;
+      const classify = (rgbs: RGB[]) => rgbs.map((rgb) => classifyLive(rgb, cal));
+      // Small stickers need resolution: the shape detector reads a larger frame than the color finder.
+      const big = detector.current ? grabFrame(v, 720) : null;
+      // Keep the same face as "front" (known by its center color) while it's still head-on enough.
+      const det = big ? detector.current!.view(big, st.frontColor >= 0 ? (rgb) => classifyLive(rgb, cal) === st.frontColor : undefined) : null;
+      const img = det ? big : grabFrame(v, 480);
       if (img) {
         // Shape-based detector first; the color-based finder (with calibrated colors) as a fallback.
         let geo: Pick<LiveFace, "corners" | "centers"> | null = null;
         let rgbs: RGB[] | null = null;
-        const det = detector.current?.update(img) ?? null;
         if (det) [geo, rgbs] = [det, det.colors];
         else {
           const near = palms.length
@@ -226,18 +237,32 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
                 y1: Math.max(...palms.map((p) => p.y)) + 0.3,
               }
             : null;
-          const box = finder.current.update(img, means ?? DEFAULT_MEANS, means ? 32 : 45, near);
+          const box = finder.current.update(img, cal, means ? 32 : 45, near);
           if (box) [geo, rgbs] = [squareFace(box), sampleGrid(img, box)];
         }
         if (geo && rgbs) {
-          const reading = rgbs.map((rgb) => classifyLive(rgb, means ?? DEFAULT_MEANS));
+          const reading = classify(rgbs);
+          st.frontColor = reading[4];
           face = { ...geo, colors: reading.map((c) => (c >= 0 ? COLOR_HEX[c] : null)) };
+          // Faces around the front, read in their standard sticker order (top=U, right=R, bottom=D, left=L).
+          const view: Record<number, number[]> = { 2: reading };
+          for (const sd of det?.sides ?? []) {
+            if (sd.seen < 7) continue; // side faces are seen at an angle; only use well-seen ones
+            const r = classify(sd.colors);
+            view[[0, 1, 3, 4][sd.side]] = r;
+            sideFaces.push({ corners: sd.corners, centers: sd.centers, colors: r.map((c) => (c >= 0 ? COLOR_HEX[c] : null)) });
+          }
           if (t.phase === "running" && st.tracker) {
-            const key = reading.join(",");
-            st.stableCount = key === st.lastKey ? st.stableCount + 1 : 1;
-            st.lastKey = key;
-            if (st.stableCount === STABLE_FRAMES) {
-              st.tracker.observe(reading, now - t.startAt);
+            // Observe once the front has been steady for a few frames, and again whenever the
+            // whole view (front and sides) has been steady, since side faces come and go.
+            const frontKey = reading.join(",");
+            const fullKey = JSON.stringify(view);
+            st.stableCount = frontKey === st.lastKey ? st.stableCount + 1 : 1;
+            st.lastKey = frontKey;
+            st.fullCount = fullKey === st.lastFull ? st.fullCount + 1 : 1;
+            st.lastFull = fullKey;
+            if (st.stableCount === STABLE_FRAMES || (st.fullCount === STABLE_FRAMES && Object.keys(view).length > 1)) {
+              st.tracker.observe(st.fullCount >= STABLE_FRAMES ? view : reading, now - t.startAt);
               setLive(st.tracker.liveNotation());
             }
           }
@@ -250,12 +275,14 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
       const hit = t.padsHit(palms);
       return {
         face,
+        sides: sideFaces,
         palms,
         pads: pads.map((pad, i) => ({ pad, state: hit[i] || st.space ? armed : "off", editable: t.phase !== "running" })),
       };
     }
     return {
       face,
+      sides: sideFaces,
       palms,
       rest: t.rest && (t.phase === "ready" || t.phase === "running")
         ? t.rest.map((at) => ({ at, r: STOP_R, state: t.phase === "ready" ? "ready" : "off" }))

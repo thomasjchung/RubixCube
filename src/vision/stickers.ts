@@ -67,31 +67,60 @@ export interface FaceDetection {
   seen: number;
   /** every sticker-like outline found, for debugging overlays */
   candidates: Sticker[];
+  /** other placements that fit the seen stickers equally well (part of the face was hidden) */
+  alternatives?: Omit<FaceDetection, "candidates">[];
 }
 
 export interface DetectOptions {
   canny?: [number, number];
 }
 
-/** Find sticker-like outlines. */
+/**
+ * Find sticker-like outlines from two sources, since neither catches every sticker:
+ * - edges (Canny): works for any cube body color, but small stickers get swallowed by thick edges;
+ * - brightness: stickers are brighter than the plastic around them, and flat backgrounds drop out
+ *   because they aren't brighter than their own surroundings.
+ */
 export function findStickers(cv: CV, img: Img, opts: DetectOptions = {}): Sticker[] {
   const src = cv.matFromImageData(img);
   const gray = new cv.Mat();
-  const edges = new cv.Mat();
-  const contours = new cv.MatVector();
-  const hierarchy = new cv.Mat();
+  const bin = new cv.Mat();
+  const channels = new cv.MatVector();
   const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
   const out: Sticker[] = [];
   try {
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
     cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
     const [lo, hi] = opts.canny ?? [20, 60];
-    cv.Canny(gray, edges, lo, hi);
-    cv.dilate(edges, edges, kernel);
-    cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+    cv.Canny(gray, bin, lo, hi);
+    cv.dilate(bin, bin, kernel);
+    collect(cv, img, bin, cv.RETR_LIST, out);
 
+    // Brightness = max(R, G, B), so saturated colors count as bright as white.
+    // (MatVector.get returns a new Mat each call; they must be freed or the WASM heap fills up.)
+    cv.split(src, channels);
+    const [r, g, b] = [0, 1, 2].map((k) => channels.get(k));
+    cv.max(r, g, gray);
+    cv.max(gray, b, gray);
+    [r, g, b].forEach((m) => m.delete());
+    const block = Math.round(img.height * 0.15) | 1;
+    cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY, block, -15);
+    cv.erode(bin, bin, kernel);
+    collect(cv, img, bin, cv.RETR_EXTERNAL, out);
+  } finally {
+    [src, gray, bin, channels, kernel].forEach((m) => m.delete());
+  }
+  return dedupe(out);
+}
+
+/** Outlines in a binary image that are compact, convex, sticker-sized blobs. */
+function collect(cv: CV, img: Img, bin: CV, mode: number, out: Sticker[]) {
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+  try {
+    cv.findContours(bin, contours, hierarchy, mode, cv.CHAIN_APPROX_SIMPLE);
     const h = img.height;
-    const minSide = h * 0.025;
+    const minSide = h * 0.022;
     const maxSide = h * 0.3;
     for (let i = 0; i < contours.size(); i++) {
       const c = contours.get(i);
@@ -110,13 +139,14 @@ export function findStickers(cv: CV, img: Img, opts: DetectOptions = {}): Sticke
       const solidity = area / Math.max(1, cv.contourArea(hull));
       hull.delete();
       c.delete();
-      if (aspect < 0.55 || fill < 0.68 || solidity < 0.88) continue;
+      // Stickers on a face seen at an angle are squashed (low aspect) and sheared (lower fill).
+      if (aspect < 0.35 || fill < 0.6 || solidity < 0.88) continue;
       out.push({ c: { x: r.center.x, y: r.center.y }, size: Math.sqrt(area), aspect, angle: ((r.angle % 90) + 90) % 90 });
     }
   } finally {
-    [src, gray, edges, contours, hierarchy, kernel].forEach((m) => m.delete());
+    contours.delete();
+    hierarchy.delete();
   }
-  return dedupe(out);
 }
 
 /** The inner and outer edge of one sticker give two outlines; keep one per location. */
@@ -133,10 +163,81 @@ function dedupe(list: Sticker[]): Sticker[] {
   return kept;
 }
 
-export function detectFace(cv: CV, img: Img, opts: DetectOptions = {}): FaceDetection | null {
+/** Every face found in the image (up to 3 are visible at once), best first. */
+export function detectFaces(cv: CV, img: Img, opts: DetectOptions = {}): FaceDetection[] {
   const candidates = findStickers(cv, img, opts);
-  const face = fitGrid(candidates);
-  return face && { ...face, candidates };
+  return fitFaces(candidates).map((f) => ({ ...f, candidates }));
+}
+
+/** The single best face (the one most squarely toward the camera). */
+export function detectFace(cv: CV, img: Img, opts: DetectOptions = {}): FaceDetection | null {
+  return detectFaces(cv, img, opts)[0] ?? null;
+}
+
+type RGB3 = [number, number, number];
+
+/**
+ * What the caller knows about the face it wants, from the cube's center colors (centers never
+ * move, so they identify faces): how unlike the wanted center a color is, and on which side of
+ * the wanted face a neighbouring center should appear.
+ */
+export interface FaceHint {
+  /** distance of a center color from the wanted face's center color (lower = more alike) */
+  center: (rgb: RGB3) => number;
+  /** side of the wanted face (0 top, 1 right, 2 bottom, 3 left, as the camera sees it) where a
+   *  face with this center color belongs, or null if the color isn't clearly one of its neighbours */
+  side?: (rgb: RGB3) => number | null;
+}
+
+export interface Picked {
+  face: Omit<FaceDetection, "candidates">;
+  /** the grid was turned to match a neighbouring face's center */
+  oriented: boolean;
+}
+
+/**
+ * Choose the face to read. With a hint: the face (or runner-up placement, when part of a face was
+ * hidden) whose center sticker best matches the wanted center, turned so that any neighbouring
+ * face seen next to it sits on the side the hint expects.
+ */
+export function pickFace(img: Img, faces: FaceDetection[], hint?: FaceHint): Picked | null {
+  if (!faces.length) return null;
+  if (!hint) return { face: faces[0], oriented: false };
+  const centerOf = (f: Fit) => sampleAt(img, [f.centers[4]], f.stickerSize * 0.25)[0];
+  // Runner-ups only win when clearly better: they are less likely placements to begin with.
+  let best: { face: Fit; d: number } | null = null;
+  faces.forEach((f, n) => {
+    const d = hint.center(centerOf(f)) + n * 2;
+    if (!best || d < best.d) best = { face: f, d };
+    for (const a of f.alternatives ?? []) {
+      const da = hint.center(centerOf(a)) + 12;
+      if (da < best.d) best = { face: a, d: da };
+    }
+  });
+  let face: Fit = best!.face;
+  if (!hint.side) return { face, oriented: false };
+
+  // Which side of this face each other face is on, as the grid currently reads it.
+  for (const other of faces) {
+    if (len(sub(other.centers[4], face.centers[4])) < face.stickerSize) continue; // the same face
+    const want = hint.side(centerOf(other));
+    if (want === null) continue;
+    const seen = sideOf(face, other.centers[4]);
+    return { face: rotateFace(face, (seen - want + 4) % 4), oriented: true };
+  }
+  return { face, oriented: false };
+}
+
+/** Re-read a face as if turned a quarter turn counter-clockwise k times (side k becomes the top). */
+export function rotateFace<T extends Pick<Fit, "centers" | "corners">>(f: T, k: number): T {
+  let { centers, corners } = f;
+  for (let n = 0; n < k; n++) {
+    const old = centers;
+    centers = [];
+    for (let r = 0; r < 3; r++) for (let col = 0; col < 3; col++) centers.push(old[col * 3 + (2 - r)]);
+  }
+  corners = corners.map((_, i) => corners[(i + k) % 4]);
+  return { ...f, centers, corners };
 }
 
 // ---------------------------------------------------------------------------
@@ -145,13 +246,81 @@ export function detectFace(cv: CV, img: Img, opts: DetectOptions = {}): FaceDete
 const sub = (a: P, b: P): P => ({ x: a.x - b.x, y: a.y - b.y });
 const len = (a: P) => Math.hypot(a.x, a.y);
 
-export function fitGrid(stickers: Sticker[]): Omit<FaceDetection, "candidates"> | null {
-  if (stickers.length < 4) return null;
+type Fit = Omit<FaceDetection, "candidates">;
 
-  // Links between stickers that are plausibly direct neighbours on one face.
-  const links: [number, number, P][] = [];
-  for (let i = 0; i < stickers.length; i++)
-    for (let j = i + 1; j < stickers.length; j++) {
+/** Find faces one at a time, removing each face's stickers before looking for the next. */
+export function fitFaces(stickers: Sticker[]): Fit[] {
+  const faces: Fit[] = [];
+  let left = stickers.map((_, i) => i);
+  for (let n = 0; n < 3 && left.length >= 5; n++) {
+    const f = fitBest(stickers, left);
+    if (!f) break;
+    faces.push(f.fit);
+    left = left.filter((i) => !f.used.has(i));
+  }
+  // The face most squarely toward the camera looks biggest; prefer it among well-seen faces.
+  const top = Math.max(0, ...faces.map((f) => f.seen));
+  return faces.sort((p, q) => Number(q.seen >= top - 2) - Number(p.seen >= top - 2) || area(q) - area(p));
+}
+
+/** On-screen area of a face (bigger = more squarely toward the camera). */
+export function faceArea(f: Pick<Fit, "corners">): number {
+  const [a, b, , d] = f.corners;
+  return Math.abs((b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x));
+}
+const area = faceArea;
+
+/** Which side of a face's grid (0 top, 1 right, 2 bottom, 3 left, as the grid reads) a point lies on. */
+function sideOf(f: Pick<Fit, "centers">, p: P): number {
+  const c = f.centers;
+  const up = sub(c[1], c[7]), right = sub(c[5], c[3]);
+  const d = sub(p, c[4]);
+  const u = (d.x * up.x + d.y * up.y) / (up.x * up.x + up.y * up.y);
+  const r = (d.x * right.x + d.y * right.y) / (right.x * right.x + right.y * right.y);
+  return Math.abs(u) >= Math.abs(r) ? (u > 0 ? 0 : 2) : r > 0 ? 1 : 3;
+}
+
+/**
+ * The faces around `front`, each with the side of the front it's on, and turned so that it reads
+ * in the cube's standard sticker order: the face above has its bottom row against the front, the
+ * face to the right its left column, and so on (as if each face were viewed head-on with the
+ * front face's top edge kept up).
+ */
+export function sidesOf<T extends Pick<Fit, "centers" | "corners" | "stickerSize">>(front: T, faces: T[]): { side: number; face: T }[] {
+  const out: { side: number; face: T }[] = [];
+  for (const f of faces) {
+    if (f === front || len(sub(f.centers[4], front.centers[4])) < front.stickerSize) continue;
+    const side = sideOf(front, f.centers[4]);
+    if (out.some((o) => o.side === side)) continue;
+    const toFront = sideOf(f, front.centers[4]);
+    const want = (side + 2) % 4;
+    out.push({ side, face: rotateFace(f, (toFront - want + 4) % 4) });
+  }
+  return out;
+}
+
+export function fitGrid(stickers: Sticker[]): Fit | null {
+  return fitFaces(stickers)[0] ?? null;
+}
+
+interface Placement {
+  fit: Fit;
+  used: Set<number>;
+  conflicts: number;
+  resid: number;
+}
+
+/**
+ * Best single face among the given stickers. Every sticker with two roughly perpendicular links
+ * to similar-looking neighbours proposes a grid (origin + two step vectors); since the steps come
+ * from one sticker's own neighbours they describe that sticker's face, not the one next to it.
+ * Each proposal is scored by the 3x3 windows around its seed.
+ */
+function fitBest(stickers: Sticker[], pool: number[]): { fit: Fit; used: Set<number> } | null {
+  const nbrs = new Map<number, P[]>(pool.map((i) => [i, []]));
+  for (const i of pool)
+    for (const j of pool) {
+      if (j <= i) continue;
       const a = stickers[i], b = stickers[j];
       const ratio = a.size / b.size;
       if (ratio < 0.7 || ratio > 1.43) continue;
@@ -160,124 +329,156 @@ export function fitGrid(stickers: Sticker[]): Omit<FaceDetection, "candidates"> 
       const da = Math.abs(a.angle - b.angle);
       if (Math.min(da, 90 - da) > 20) continue;
       const d = sub(b.c, a.c);
-      const s = (a.size + b.size) / 2;
       const dl = len(d);
-      if (dl < 0.95 * s || dl > 1.75 * s) continue;
-      links.push([i, j, d]);
+      const s = (a.size + b.size) / 2;
+      // The outline can be well inside the sticker (thick edges on small stickers), so allow wide gaps.
+      if (dl < 0.95 * s || dl > 2.3 * s) continue;
+      nbrs.get(i)!.push(d);
+      nbrs.get(j)!.push({ x: -d.x, y: -d.y });
     }
 
-  // Connected groups of linked stickers; try each group with enough members.
-  const parent = stickers.map((_, i) => i);
-  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  for (const [i, j] of links) parent[find(i)] = find(j);
-  const groups = new Map<number, number[]>();
-  stickers.forEach((_, i) => {
-    const r = find(i);
-    if (!groups.has(r)) groups.set(r, []);
-    groups.get(r)!.push(i);
-  });
-
-  let best: Omit<FaceDetection, "candidates"> | null = null;
-  for (const members of groups.values()) {
-    if (members.length < 4) continue;
-    const set = new Set(members);
-    const g = fitGroup(stickers, members, links.filter(([i]) => set.has(i)));
-    if (g && (!best || g.seen > best.seen || (g.seen === best.seen && g.stickerSize > best.stickerSize))) best = g;
+  const all: Placement[] = [];
+  for (const seed of pool) {
+    const ds = nbrs.get(seed)!;
+    for (let a = 0; a < ds.length; a++)
+      for (let b = a + 1; b < ds.length; b++) {
+        const u = ds[a], v = ds[b];
+        const lu = len(u), lv = len(v);
+        if (lu / lv < 0.6 || lu / lv > 1.67) continue;
+        const sin = Math.abs(u.x * v.y - u.y * v.x) / (lu * lv);
+        if (sin < 0.6) continue; // need two clearly different directions (not a diagonal pair)
+        all.push(...placements(stickers, pool, seed, u, v));
+      }
   }
-  return best;
+  if (!all.length) return null;
+  all.sort((p, q) => q.fit.seen - p.fit.seen || p.conflicts - q.conflicts || p.resid - q.resid);
+  const best = all[0];
+  // Runner-up placements over mostly the same stickers: when part of the face is hidden, or two
+  // faces line up, the true 3x3 window can be one row or column over. Shape alone can't always
+  // tell; the caller can choose by the center sticker's color (pickFace).
+  const alts: Placement[] = [];
+  for (const p of all.slice(1)) {
+    if (alts.length >= 3 || p.fit.seen < best.fit.seen - 1) break;
+    if (p.conflicts > best.conflicts) continue;
+    if ([...p.used].filter((i) => best.used.has(i)).length < 4) continue;
+    if (sameGrid(p.fit, best.fit) || alts.some((a) => sameGrid(a.fit, p.fit))) continue;
+    alts.push(p);
+  }
+  const fit = alts.length ? { ...best.fit, alternatives: alts.map((a) => a.fit) } : best.fit;
+  return { fit, used: best.used };
 }
 
-function fitGroup(stickers: Sticker[], members: number[], allLinks: [number, number, P][]): Omit<FaceDetection, "candidates"> | null {
-  // Diagonal neighbours are ~1.4x farther than direct ones; drop them so they don't skew the axes.
-  const lens = allLinks.map(([, , d]) => len(d)).sort((a, b) => a - b);
-  const typical = lens[lens.length >> 1];
-  const links = allLinks.filter(([, , d]) => len(d) < 1.22 * typical);
-  if (links.length < 3) return null;
-  // Split link directions into two families using the doubled angle (so d and -d agree).
-  const dirs = links.map(([, , d]) => {
-    const t = Math.atan2(d.y, d.x) * 2;
-    return { d, u: { x: Math.cos(t), y: Math.sin(t) } };
-  });
-  // Seed the first family with the most "horizontal" link, refine with a few 2-means rounds.
-  let c1 = { x: 1, y: 0 }, c2 = { x: -1, y: 0 };
-  for (let it = 0; it < 6; it++) {
-    const g1 = dirs.filter((v) => v.u.x * c1.x + v.u.y * c1.y >= v.u.x * c2.x + v.u.y * c2.y);
-    const g2 = dirs.filter((v) => !g1.includes(v));
-    if (!g1.length || !g2.length) return null;
-    const mean = (g: typeof dirs) => {
-      const m = g.reduce((s, v) => ({ x: s.x + v.u.x, y: s.y + v.u.y }), { x: 0, y: 0 });
-      const l = len(m) || 1;
-      return { x: m.x / l, y: m.y / l };
-    };
-    c1 = mean(g1);
-    c2 = mean(g2);
-  }
-  const axis = (c: P) => {
-    const t = Math.atan2(c.y, c.x) / 2;
-    return { x: Math.cos(t), y: Math.sin(t) };
-  };
-  // Average link vector per family, with consistent sign.
-  const basis = [c1, c2].map((c) => {
-    const ax = axis(c);
-    const fam = dirs.filter((v) => Math.abs(v.d.x * ax.x + v.d.y * ax.y) > 0.94 * len(v.d));
-    if (!fam.length) return null;
-    const m = fam.reduce((s, v) => {
-      const sign = v.d.x * ax.x + v.d.y * ax.y >= 0 ? 1 : -1;
-      return { x: s.x + sign * v.d.x, y: s.y + sign * v.d.y };
-    }, { x: 0, y: 0 });
-    return { x: m.x / fam.length, y: m.y / fam.length };
-  });
-  if (!basis[0] || !basis[1]) return null;
-  // Column axis = the more horizontal one, pointing right; row axis pointing down.
-  let [col, row] = Math.abs(basis[0].x) >= Math.abs(basis[1].x) ? [basis[0], basis[1]] : [basis[1], basis[0]];
-  if (col.x < 0) col = { x: -col.x, y: -col.y };
-  if (row.y < 0) row = { x: -row.x, y: -row.y };
-  const det = col.x * row.y - col.y * row.x;
-  if (Math.abs(det) < 0.4 * len(col) * len(row)) return null; // axes nearly parallel
+const sameGrid = (a: Fit, b: Fit) => len(sub(a.centers[4], b.centers[4])) < 0.3 * a.stickerSize;
 
-  // Integer grid coordinates relative to the member closest to the group's centroid.
-  const cx = members.reduce((s, i) => s + stickers[i].c.x, 0) / members.length;
-  const cy = members.reduce((s, i) => s + stickers[i].c.y, 0) / members.length;
-  const root = members.reduce((b, i) => (Math.hypot(stickers[i].c.x - cx, stickers[i].c.y - cy) < Math.hypot(stickers[b].c.x - cx, stickers[b].c.y - cy) ? i : b));
-  const cells = new Map<string, { i: number; j: number; p: P; err: number; size: number }>();
-  for (const k of members) {
-    const d = sub(stickers[k].c, stickers[root].c);
-    const fi = (d.x * row.y - d.y * row.x) / det; // along col
-    const fj = (col.x * d.y - col.y * d.x) / det; // along row
+/** The plausible 3x3 placements of the grid spanned by steps u, v from the seed sticker. */
+function placements(stickers: Sticker[], pool: number[], seed: number, u: P, v: P): Placement[] {
+  const o = stickers[seed].c;
+  const det = u.x * v.y - u.y * v.x;
+  // Stickers of one face are foreshortened alike: similar size and outline shape.
+  const alike = (k: number, ref: Sticker) =>
+    stickers[k].size > 0.65 * ref.size && stickers[k].size < 1.55 * ref.size && Math.abs(stickers[k].aspect - ref.aspect) <= 0.25;
+  // Lattice coordinates of every sticker near the seed.
+  const cells = new Map<string, { i: number; j: number; k: number; err: number }>();
+  const near: { k: number; fi: number; fj: number }[] = [];
+  for (const k of pool) {
+    const d = sub(stickers[k].c, o);
+    const fi = (d.x * v.y - d.y * v.x) / det;
+    const fj = (u.x * d.y - u.y * d.x) / det;
+    if (Math.abs(fi) > 3.6 || Math.abs(fj) > 3.6) continue;
+    near.push({ k, fi, fj });
+    if (!alike(k, stickers[seed])) continue;
     const i = Math.round(fi), j = Math.round(fj);
     const err = Math.hypot(fi - i, fj - j);
-    if (err > 0.3) continue;
+    if (err > 0.25 || Math.abs(i) > 2 || Math.abs(j) > 2) continue;
     const key = `${i},${j}`;
     const prev = cells.get(key);
-    if (!prev || err < prev.err) cells.set(key, { i, j, p: stickers[k].c, err, size: stickers[k].size });
+    if (!prev || err < prev.err) cells.set(key, { i, j, k, err });
   }
-
-  // Best 3x3 window.
   const pts = [...cells.values()];
-  let win: typeof pts = [];
-  let wi = 0, wj = 0;
-  const is = new Set(pts.map((p) => p.i)), js = new Set(pts.map((p) => p.j));
-  for (const i0 of [...is].flatMap((i) => [i - 2, i - 1, i]))
-    for (const j0 of [...js].flatMap((j) => [j - 2, j - 1, j])) {
+  const out: Placement[] = [];
+  let top = 0;
+  const wins: { i0: number; j0: number; inside: typeof pts }[] = [];
+  for (let i0 = -2; i0 <= 0; i0++)
+    for (let j0 = -2; j0 <= 0; j0++) {
       const inside = pts.filter((p) => p.i >= i0 && p.i <= i0 + 2 && p.j >= j0 && p.j <= j0 + 2);
-      if (inside.length > win.length) [win, wi, wj] = [inside, i0, j0];
+      if (inside.length < 5) continue;
+      top = Math.max(top, inside.length);
+      wins.push({ i0, j0, inside });
     }
-  if (win.length < 5) return null;
+  for (const { i0, j0, inside } of wins) {
+    if (inside.length < top) continue;
+    // Re-read the stickers against the fitted window (better than the seed's own two steps, which
+    // drift under perspective), then refit.
+    let cells = inside.map((p) => ({ gi: p.i - i0, gj: p.j - j0, k: p.k }));
+    const first = fitWindow(stickers, cells);
+    if (!first) continue;
+    const asp = cells.map((c) => stickers[c.k].aspect).sort((a, b) => a - b);
+    const typical: Sticker = { c: o, size: first.fit.stickerSize, aspect: asp[asp.length >> 1], angle: 0 };
+    const like = (k: number) => alike(k, typical);
+    const grid = (A: number[], k: number) => {
+      const d = sub(stickers[k].c, { x: A[0], y: A[3] });
+      const det2 = A[1] * A[5] - A[2] * A[4];
+      return { gi: (d.x * A[5] - d.y * A[2]) / det2, gj: (A[1] * d.y - A[4] * d.x) / det2 };
+    };
+    const byCell = new Map<string, { gi: number; gj: number; k: number; err: number }>();
+    for (const n of near) {
+      if (!like(n.k)) continue;
+      const g = grid(first.A, n.k);
+      const gi = Math.round(g.gi), gj = Math.round(g.gj);
+      const err = Math.hypot(g.gi - gi, g.gj - gj);
+      if (gi < 0 || gi > 2 || gj < 0 || gj > 2 || err > 0.3) continue;
+      const prev = byCell.get(`${gi},${gj}`);
+      if (!prev || err < prev.err) byCell.set(`${gi},${gj}`, { gi, gj, k: n.k, err });
+    }
+    if (byCell.size > cells.length) cells = [...byCell.values()];
+    const fit = cells === first.cells ? first : fitWindow(stickers, cells) ?? first;
+    cells = fit.cells;
+    // A sticker-sized outline inside this window that isn't on one of its cells belongs to
+    // another face (or isn't a sticker): the window has slid off this face.
+    let conflicts = 0;
+    for (const n of near) {
+      if (!like(n.k) || cells.some((c) => c.k === n.k)) continue;
+      const g = grid(fit.A, n.k);
+      if (g.gi > -0.5 && g.gi < 2.5 && g.gj > -0.5 && g.gj < 2.5) conflicts++;
+    }
+    out.push({ fit: fit.fit, used: new Set(cells.map((c) => c.k)), conflicts, resid: fit.resid });
+  }
+  return out;
+}
 
-  // Least-squares affine map (gi, gj) -> (x, y) with gi = col index 0..2, gj = row index 0..2.
-  const A = fitAffine(win.map((p) => [p.i - wi, p.j - wj] as [number, number]), win.map((p) => p.p));
+/** Least-squares grid through the seen stickers of one window; null if they don't lie on one. */
+type Cell = { gi: number; gj: number; k: number };
+
+function fitWindow(stickers: Sticker[], cells: Cell[]): { fit: Fit; resid: number; A: number[]; cells: Cell[] } | null {
+  const A = fitAffine(cells.map((c) => [c.gi, c.gj] as [number, number]), cells.map((c) => stickers[c.k].c));
   if (!A) return null;
-  const map = (gi: number, gj: number): P => ({ x: A[0] + A[1] * gi + A[2] * gj, y: A[3] + A[4] * gi + A[5] * gj });
-  // Reject if the seen stickers don't sit where the fitted grid says (not a single flat face).
+  let map = (gi: number, gj: number): P => ({ x: A[0] + A[1] * gi + A[2] * gj, y: A[3] + A[4] * gi + A[5] * gj });
   const spacing = (len({ x: A[1], y: A[4] }) + len({ x: A[2], y: A[5] })) / 2;
-  const resid = win.map((p) => len(sub(map(p.i - wi, p.j - wj), p.p))).sort((a, b) => a - b);
+  const resid = cells.map((c) => len(sub(map(c.gi, c.gj), stickers[c.k].c))).sort((a, b) => a - b);
   if (resid[resid.length >> 1] > 0.18 * spacing || resid[resid.length - 1] > 0.45 * spacing) return null;
 
+  // Orient the grid the way the camera sees it: columns run left to right, rows top to bottom.
+  const col = { x: A[1], y: A[4] }, row = { x: A[2], y: A[5] };
+  const swap = Math.abs(col.x) < Math.abs(row.x);
+  const [c, r] = swap ? [row, col] : [col, row];
+  const fi = c.x < 0, fj = r.y < 0;
+  const raw = map;
+  map = (i, j) => {
+    const a = fi ? 2 - i : i, b = fj ? 2 - j : j;
+    return swap ? raw(b, a) : raw(a, b);
+  };
+
   const centers: P[] = [];
-  for (let gj = 0; gj < 3; gj++) for (let gi = 0; gi < 3; gi++) centers.push(map(gi, gj));
+  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) centers.push(map(i, j));
   const corners = [map(-0.5, -0.5), map(2.5, -0.5), map(2.5, 2.5), map(-0.5, 2.5)];
-  const sizes = win.map((p) => p.size).sort((a, b) => a - b);
-  return { centers, corners, stickerSize: sizes[sizes.length >> 1], seen: win.length };
+  const sizes = cells.map((c) => stickers[c.k].size).sort((a, b) => a - b);
+  const meanResid = resid.reduce((s, x) => s + x, 0) / resid.length / spacing;
+  // Stickers of one face are foreshortened alike; a window that takes a row from the next face
+  // over mixes flatter and squarer outlines.
+  const asp = cells.map((c) => stickers[c.k].aspect);
+  const am = asp.reduce((s, x) => s + x, 0) / asp.length;
+  const spread = Math.sqrt(asp.reduce((s, x) => s + (x - am) ** 2, 0) / asp.length);
+  return { fit: { centers, corners, stickerSize: sizes[sizes.length >> 1], seen: cells.length }, resid: meanResid + spread, A, cells };
 }
 
 /** Solve x = a0 + a1*i + a2*j and y = b0 + b1*i + b2*j by least squares. */
@@ -332,6 +533,8 @@ export interface LiveFace {
   seen: number;
   /** sampling radius in pixels of the processed image */
   radius: number;
+  /** turned to match a neighbouring face's center */
+  oriented?: boolean;
 }
 
 /** Turn a fixed square (fractions of the frame) into face geometry, for the fallback grid. */
@@ -349,26 +552,76 @@ export function squareFace(box: { x: number; y: number; w: number; h: number }):
 export class LiveFaceDetector {
   private last: LiveFace | null = null;
   private missed = 0;
+  /** sticker-like outlines in the latest frame (for "keep your fingers off the face" hints) */
+  candidates = 0;
 
   constructor(private cv: CV) {}
 
-  update(img: Img): LiveFace | null {
-    const det = detectFace(this.cv, img);
-    if (det) {
+  update(img: Img, hint?: FaceHint): LiveFace | null {
+    const candidates = findStickers(this.cv, img);
+    this.candidates = candidates.length;
+    const faces = fitFaces(candidates).map((f) => ({ ...f, candidates }));
+    const picked = pickFace(img, faces, hint);
+    if (picked) {
+      const { face } = picked;
       const norm = (p: P) => ({ x: p.x / img.width, y: p.y / img.height });
       this.last = {
-        centers: det.centers.map(norm),
-        corners: det.corners.map(norm),
-        colors: sampleAt(img, det.centers, det.stickerSize * 0.25),
-        seen: det.seen,
-        radius: det.stickerSize * 0.25,
+        centers: face.centers.map(norm),
+        corners: face.corners.map(norm),
+        colors: sampleAt(img, face.centers, face.stickerSize * 0.25),
+        seen: face.seen,
+        radius: face.stickerSize * 0.25,
+        oriented: picked.oriented,
       };
       this.missed = 0;
       return this.last;
     }
+    return this.remembered(img);
+  }
+
+  /**
+   * Everything visible for move tracking: the front face plus the faces around it.
+   * `isFront` recognizes the previous front by its center color, so the front stays the same face
+   * while it's still reasonably head-on (a cube tilted to 45° doesn't flip between two "fronts").
+   */
+  view(img: Img, isFront?: (center: RGB3) => boolean): LiveView | null {
+    const candidates = findStickers(this.cv, img);
+    this.candidates = candidates.length;
+    const faces = fitFaces(candidates);
+    if (!faces.length) {
+      const last = this.remembered(img);
+      return last && { ...last, sides: [] };
+    }
+    let front = faces[0];
+    if (isFront) {
+      const keep = faces.find(
+        (f) => f.seen >= 6 && area(f) >= 0.5 * area(faces[0]) && isFront(sampleAt(img, [f.centers[4]], f.stickerSize * 0.25)[0]),
+      );
+      if (keep) front = keep;
+    }
+    const norm = (p: P) => ({ x: p.x / img.width, y: p.y / img.height });
+    const live = (f: Fit) => ({
+      centers: f.centers.map(norm),
+      corners: f.corners.map(norm),
+      colors: sampleAt(img, f.centers, f.stickerSize * 0.25),
+      seen: f.seen,
+      radius: f.stickerSize * 0.25,
+    });
+    this.last = live(front);
+    this.missed = 0;
+    const sides = sidesOf(front, faces).map(({ side, face }) => ({ side, ...live(face) }));
+    return { ...this.last, sides };
+  }
+
+  private remembered(img: Img): LiveFace | null {
     if (++this.missed > 4) this.last = null;
     if (!this.last) return null;
     const px = this.last.centers.map((p) => ({ x: p.x * img.width, y: p.y * img.height }));
     return { ...this.last, colors: sampleAt(img, px, this.last.radius) };
   }
+}
+
+export interface LiveView extends LiveFace {
+  /** faces around the front: side 0 top, 1 right, 2 bottom, 3 left; read in standard sticker order */
+  sides: (LiveFace & { side: number })[];
 }

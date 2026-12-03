@@ -15,8 +15,14 @@ Open `http://localhost:5173/?demo` to see the review screen with a made-up solve
 
 1. **Scramble.** Shows a random 21-move scramble (held white on the bottom, green in front — change `SCRAMBLE_HOLD` in `src/cube/scramble.ts` to use another hold) and what the cube should
    look like afterwards. You can also paste your own.
-2. **Verify.** Hold each face up anywhere in view; the purple grid locks onto it (or use the fixed center grid) and
-   press Space. The scan is checked for a valid cube
+2. **Verify.** Hold each face up anywhere in view; the purple grid locks onto it (or use the fixed center grid).
+   Keep it steady for about half a second and it's **captured automatically**, then turn the cube to the next face as
+   the instructions say. A face is only auto-captured when its center is the color asked for and it doesn't look like
+   a face already captured; red/orange and white/yellow, easily confused before calibration, are told apart relative
+   to whichever of the pair was captured first. Space or Capture still works, and auto-capture can be turned off. The
+   scan doesn't depend on how each face was turned: a face captured sideways or upside down is turned to whichever of
+   its four rotations best fits the scramble (keeping it as captured on a tie), and the review says which faces were
+   turned. The scan is checked for a valid cube
    and compared sticker by sticker with the scramble; click any misread sticker to fix it. The scan also calibrates the
    sticker colors for move tracking.
 3. **Solve.** Two start/stop modes, both stackmat-style:
@@ -42,8 +48,13 @@ Open `http://localhost:5173/?demo` to see the review screen with a made-up solve
 ## Move tracking: be aware
 
 - **Camera (experimental).** A webcam only sees the face pointed at it, and hands cover stickers, so moves can't be
-  read directly. The tracker keeps many guesses about the cube's state and, whenever the front face holds still for
-  ~100 ms, keeps the move sequences (up to 2–3 moves) that best explain what it sees. Turns hidden at the time, such
+  read directly. The tracker keeps many guesses about the cube's state and, whenever the view holds still for
+  ~100 ms, keeps the move sequences (up to 2–3 moves) that best explain what it sees. It reads every visible face:
+  the front plus the faces above, beside or below it, each put in standard sticker order using the edge it shares
+  with the front. Centers never move relative to each other, so a mismatched center counts much more than an
+  ordinary sticker, and the front stays the same face (recognized by its center color) while it's still reasonably
+  head-on, so tilting the cube doesn't register as a rotation. In simulation, with hidden and misread stickers, seeing
+  the side faces took recovery from 1 of 6 solves to 6 of 6. Turns hidden at the time, such
   as B, are inferred once their effect becomes visible. In simulation it reconstructs full solves reliably. The cube is found
   anywhere in the frame (it searches near your hands first), but the face must be roughly upright and facing the
   camera. On a real cube it works best with **slow, deliberate turning, one face toward the camera, and good, even
@@ -56,19 +67,38 @@ Open `http://localhost:5173/?demo` to see the review screen with a made-up solve
 
 ## Face detection
 
-Faces are found by shape with [OpenCV.js](https://docs.opencv.org/4.x/d5/d10/tutorial_js_root.html), not by
-color, so detection works before your colors are calibrated:
+Faces are found by shape with [OpenCV.js](https://docs.opencv.org/4.x/d5/d10/tutorial_js_root.html), with the
+cube's center colors used only to choose between faces and to orient the grid:
 
-1. Edges are traced into outlines, and outlines that look like stickers are kept: compact, roughly square, similar
-   size and shape.
-2. Neighboring stickers are linked, the face's two grid directions are estimated from those links, and each
-   sticker gets a row and column.
-3. The 3×3 window with the most stickers is fit with an affine map. That handles a tilted or angled face and fills in
-   stickers hidden by fingers or glare (at least 5 of 9 must be visible).
+1. **Sticker candidates** come from two sources: edge outlines (any cube body) and blobs brighter than their
+   surroundings (stickers on black plastic; flat backgrounds drop out). Kept outlines are compact and convex; squashed
+   ones are allowed, since a face seen at an angle has flattened stickers.
+2. **Each face separately.** Every sticker with two roughly perpendicular neighbours proposes a grid from its own
+   neighbours, so the grid describes that sticker's face rather than the one next to it. Grid members must look like
+   the seed (similar size and shape), and a 3×3 placement that would cover a sticker that doesn't fit it has slid
+   onto another face. The best face is taken, its stickers removed, and the search repeated, so up to 3 visible
+   faces are found. Hidden stickers (fingers, glare) are filled in from the fit; at least 5 of 9 must be visible.
+3. **Centers pick and orient the face.** When part of a face is hidden, or two faces line up, the true placement can
+   be one row or column over, and shape alone can't always tell. Centers never move, so during the scan the
+   scramble says which center color should face the camera and which colors belong on each side. The scan picks
+   the face (or runner-up placement) whose center best matches, and if a neighbouring face is visible, turns the grid
+   so that face is on the side it belongs. Colors aren't calibrated yet, so centers already captured are used as
+   references where possible, and a side is only trusted when one color is clearly nearest.
 
-It works best on cubes with black borders between stickers. On rendered test frames (angled up to ~30°, tilted up to
-~20°, cluttered backgrounds, finger-like blobs) it found the face in 84 of 84 frames and read all 9 colors correctly
-in 82. OpenCV.js is about 10 MB and loads in the background the first time the scan or solve screen opens.
+Frames are processed at 960 px wide on the scan screen (720 px while solving); stickers of a cube at arm's length
+are too small at lower resolutions.
+
+Results with `npm run detect`:
+
+| Frames | Face found | Correct grid | With the center hint |
+| --- | --- | --- | --- |
+| 30 real webcam frames (solved cube, many angles and fingers) | 27 | 24 | 26 |
+| 24 rendered frames | 24 | 24 | 24 |
+| 60 hard rendered frames (steep angles, clutter, finger-like blobs) | 60 | 57 | 58 |
+
+On the real frames, "correct" allows up to two stickers covered by fingers; those read as skin and need fixing on the
+review screen (or move your fingers to the edges). The 3 real frames with no face had half the face covered or heavy
+motion blur. OpenCV.js is about 10 MB and loads in the background the first time the scan or solve screen opens.
 
 **Tuning on your own camera.** Use **Save frame** on the scan or solve screen to download what the camera sees.
 Then:
@@ -76,6 +106,7 @@ Then:
 ```bash
 mkdir frames && mv ~/Downloads/cube-*.png frames/
 npm run detect          # writes annotated copies to frames/out/
+SOLVED=1 DETECT_W=960 npm run detect   # frames of a solved cube: checks each face reads as one color
 ```
 
 In the annotated copies, magenta dots are sticker candidates, the purple outline is the fitted face, and black dots
