@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PNG } from "pngjs";
 import { describe, it } from "vitest";
-import { solved } from "../src/cube/model";
+import { applyMoves, isSolved, parseAlg, solved, stateKey } from "../src/cube/model";
 import { DEFAULT_MEANS } from "../src/vision/colors";
 import { LAYERS } from "../src/vision/motion";
 import { SolveTracking } from "../src/vision/solveTracking";
@@ -26,7 +26,9 @@ const VIDEO = process.env.VIDEO;
     execFileSync("ffmpeg", ["-v", "error", ...range, "-i", VIDEO!, "-vf", `fps=${fps},scale=720:-1`, join(dir, "f%05d.png")]);
     const files = readdirSync(dir).filter((f) => f.endsWith(".png")).sort();
     const det = new LiveFaceDetector(cv);
-    const st = new SolveTracking(solved(), DEFAULT_MEANS);
+    // SCRAMBLE: the scramble (from white top, green front), so the tracker knows the start.
+    const start = process.env.SCRAMBLE ? applyMoves(solved(), parseAlg(process.env.SCRAMBLE)) : solved();
+    const st = new SolveTracking(start, DEFAULT_MEANS);
     let found = 0;
     files.forEach((f, i) => {
       const png = PNG.sync.read(readFileSync(join(dir, f)));
@@ -50,7 +52,18 @@ const VIDEO = process.env.VIDEO;
       void r;
     });
     console.log(`${files.length} frames, face found in ${found}`);
-    console.log("tracked:", st.finish(files.length * 1000 / fps).moves.map((m) => m.move).join(" "));
+    const res = st.finish((files.length * 1000) / fps);
+    console.log("tracked:", res.moves.map((m) => m.move).join(" "), res.solved ? "(solved)" : "(not solved)");
+    // MOVES: what was actually done, to see how far the tracker stayed right.
+    if (process.env.MOVES) {
+      const keys: string[] = [];
+      let s = start;
+      for (const m of parseAlg(process.env.MOVES)) keys.push(stateKey((s = applyMoves(s, [m]))));
+      // states are compared up to whole-cube rotation-free identity, so rotations must match too
+      let k = start, best = 0;
+      for (const m of res.moves) { k = applyMoves(k, [m.move]); best = Math.max(best, keys.indexOf(stateKey(k)) + 1); }
+      console.log(`actual:  ${process.env.MOVES} (${isSolved(s) ? "solves it" : "doesn't solve it"}); tracker reached move ${best} of ${keys.length}`);
+    }
     rmSync(dir, { recursive: true });
   }, 900000);
 });
