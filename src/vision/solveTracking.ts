@@ -60,6 +60,7 @@ const CONFIRM_FRAMES = 3;
 const SETTLE_FRAMES = 3;
 /** after this long without a reading, take a looser one */
 const STALE_MS = Infinity;
+const DURING_WEIGHT = 0.15;
 /** a sticker less uniform than this is caught mid-turn (or under glare): not read */
 const MIN_UNIFORM = 0.55;
 const ROTATION_WINDOW_MS = 250;
@@ -68,6 +69,8 @@ const CENTER_FRAMES = 4;
 export class SolveTracking {
   /** after this long without a reading, take a looser one (Infinity: never) */
   static staleMs = STALE_MS;
+  /** check the stickers a turn isn't moving on every frame of it */
+  static duringChecks = true;
   readonly tracker: MoveTracker;
   readonly motion = new MotionDetector();
   /** every motion burst seen, for the solve log */
@@ -148,6 +151,18 @@ export class SolveTracking {
     this.last = result.motion = this.motion.push(t, sample);
     if (result.motion.moving) this.burstViews.set(t, view);
     for (const ev of this.motion.take()) {
+      // While this turn ran, the stickers it wasn't moving still showed the cube as it was
+      // before it: a mild check on each of those frames.
+      if (SolveTracking.duringChecks) {
+        const top = LAYERS[ev.p.indexOf(Math.max(...ev.p))];
+        const moving = movedBy(top);
+        for (const [ft, v] of this.burstViews) {
+          if (ft < ev.t0 || ft > ev.t1) continue;
+          const partial: Record<number, number[]> = {};
+          for (const [f, colors] of Object.entries(v)) partial[Number(f)] = colors.map((c, k) => (moving[Number(f) * 9 + k] ? -1 : c));
+          this.tracker.check(partial, DURING_WEIGHT);
+        }
+      }
       this.turned(ev);
       // Another turn followed straight on: the stickers that turn isn't moving already show how
       // far this one went (R vs R' vs R2).
@@ -220,11 +235,14 @@ export class SolveTracking {
 
   private turned(ev: TurnEvent) {
     // Motion around a change of the facing center is a rotation, whatever layer pattern the
-    // frames happened to show while the grid hopped from face to face.
+    // frames showed while the grid hopped from face to face. (Slices and wide turns move the
+    // center too, but counting them here measured worse: they're rarer, and their own pattern
+    // usually names them.)
     if (this.rotatedAt >= 0 && ev.t0 - ROTATION_WINDOW_MS <= this.rotatedAt && this.rotatedAt <= ev.t1 + ROTATION_WINDOW_MS) {
       const rot = LAYERS.map((b) => "xyz".includes(b));
       const z = ev.p.reduce((a, p, l) => a + (rot[l] ? p : 0), 0) || 1;
-      ev = { ...ev, p: ev.p.map((p, l) => (rot[l] ? (0.6 * (p / z + 1 / 3)) / 2 : 0.1 * p)), pNone: 0.3 };
+      const nRot = rot.filter(Boolean).length;
+      ev = { ...ev, p: ev.p.map((p, l) => (rot[l] ? (0.6 * (p / z + 1 / nRot)) / 2 : 0.1 * p)), pNone: 0.3 };
     }
     this.events.push(ev);
     this.tracker.motion(ev);

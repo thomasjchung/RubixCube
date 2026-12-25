@@ -54,7 +54,8 @@ export type Sample = (Lab | null)[];
 
 const CHANGED = 20; // a color change this big (labDist) counts as a sticker changing
 const MIN_CHANGED = 2; // stickers that must change for a frame to count as moving
-const QUIET_FRAMES = 2; // still frames that end a burst
+const QUIET_MS = 55; // stillness that ends a burst (two frames at 30 fps)
+const COMPARE_MS = 25; // how far back the compared frame is
 const MAX_GAP_MS = 350; // a burst with no face seen for this long ends
 
 /** How much a color distance looks like a real change (0 = same color, 1 = clearly different). */
@@ -82,26 +83,31 @@ export interface FrameMotion {
 }
 
 export class MotionDetector {
-  private prev: Sample | null = null;
+  private past: { t: number; s: Sample }[] = [];
   private prevT = 0;
   private burst: BurstFrame[] = [];
-  private quiet = 0;
   private events: TurnEvent[] = [];
   /** frames still in a row (no burst running) */
   stillFrames = 0;
 
   /** Feed one frame. Returns this frame's motion; finished bursts are collected by take(). */
   push(t: number, s: Sample): FrameMotion {
-    const prev = this.prev;
     if (!s.some(Boolean)) {
       // Nothing seen: a long gap ends a running burst.
       if (this.burst.length && t - this.burst[this.burst.length - 1].t > MAX_GAP_MS) this.close();
       return { moving: false, changed: 0 };
     }
-    this.prev = s;
-    const dt = t - this.prevT;
+    // Compare with the frame about 1/30 s back whatever the frame rate, so a turn changes the
+    // picture as much between compared frames at 60 fps as at 30.
+    const back = this.past.filter((p) => p.t <= t - COMPARE_MS);
+    const prevEntry = back.length ? back[back.length - 1] : this.past[0];
+    this.past.push({ t, s });
+    while (this.past.length > 8 || (this.past.length > 1 && this.past[1].t <= t - COMPARE_MS)) this.past.shift();
+    const prev = prevEntry?.s ?? null;
+    const dt = prevEntry ? t - prevEntry.t : Infinity;
+    const gap = t - this.prevT;
     this.prevT = t;
-    if (dt > MAX_GAP_MS && this.burst.length) this.close();
+    if (gap > MAX_GAP_MS && this.burst.length) this.close();
     if (!prev || dt > MAX_GAP_MS) return { moving: this.active, changed: 0 };
 
     // Per-position change probabilities where both frames saw the sticker.
@@ -119,11 +125,10 @@ export class MotionDetector {
     }
     const moving = changed >= MIN_CHANGED && idx.length >= 5;
     if (!moving) {
-      if (this.burst.length && ++this.quiet >= QUIET_FRAMES) this.close();
+      if (this.burst.length && t - this.burst[this.burst.length - 1].t >= QUIET_MS) this.close();
       if (!this.burst.length) this.stillFrames++;
       return { moving: false, changed };
     }
-    this.quiet = 0;
     this.stillFrames = 0;
 
     // Log-likelihood of this frame's change pattern under each layer, and under "no turn"
@@ -166,7 +171,7 @@ export class MotionDetector {
    * the next frame can't be compared sticker by sticker with this one.
    */
   rebase() {
-    this.prev = null;
+    this.past = [];
   }
 
   get active(): boolean {
@@ -181,7 +186,6 @@ export class MotionDetector {
   private close() {
     const fr = this.burst;
     this.burst = [];
-    this.quiet = 0;
     const n = fr.length, L = LAYERS.length;
     if (!n) return;
     // prefix sums of each layer's log-likelihood

@@ -7,6 +7,7 @@ import { FaceTracker } from "../vision/cubeFinder";
 import { HandTimer, STOP_R, TimerMode, TimerPhase } from "../vision/handTimer";
 import { DEFAULT_PADS, loadHandLandmarker, loadPads, Pad, Point, readHands, savePads } from "../vision/hands";
 import { LiveFace, LiveFaceDetector, squareFace } from "../vision/stickers";
+import { retrackInWorker } from "../vision/retrack";
 import { FrameInput, SolveLog, SolveTracking } from "../vision/solveTracking";
 import { CameraStage, Overlay, PadState, PointerKind } from "./CameraStage";
 import { formatTime } from "./format";
@@ -58,6 +59,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const [handsStatus, setHandsStatus] = useState("Loading hand detection…");
   const [live, setLive] = useState<string[]>([]);
   const [motion, setMotion] = useState("");
+  const [analyzing, setAnalyzing] = useState(false);
   const [smart, setSmart] = useState<SmartPuzzle | null>(null);
   const timeEl = useRef<HTMLDivElement>(null);
 
@@ -136,16 +138,28 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
       trackedSolved = r.solved;
     } else if (source === "smart") moves = st.smartMoves;
     const log = st.log ? { ...st.log, moves, ms } : undefined;
-    const result: SolveResult = { ms, moves, source, trackedSolved, log };
+    const live: SolveResult = { ms, moves, source, trackedSolved, log };
     const rec = st.recorder;
     st.recorder = null;
-    if (!rec || rec.state === "inactive") return onDone(result);
-    const videoStart = timer.current.startAt - st.recStart;
-    // Keep a moment after the stop, then hand over the recording.
-    setTimeout(() => {
-      rec.onstop = () => onDone({ ...result, video: new Blob(st.chunks, { type: rec.mimeType }), videoStart });
-      rec.stop();
-    }, 300);
+    // The recording: keep a moment after the stop, then hand it over.
+    const video = new Promise<Pick<SolveResult, "video" | "videoStart">>((resolve) => {
+      if (!rec || rec.state === "inactive") return resolve({});
+      const videoStart = timer.current.startAt - st.recStart;
+      setTimeout(() => {
+        rec.onstop = () => resolve({ video: new Blob(st.chunks, { type: rec.mimeType }), videoStart });
+        rec.stop();
+      }, 300);
+    });
+    // Live tracking was a preview: track the solve again from what the camera saw, with the
+    // slower search live tracking can't afford, and keep whichever got the cube solved.
+    const again = log && log.frames.length
+      ? retrackInWorker(log).then(
+          (r) => (r.solved || !trackedSolved ? { moves: r.moves, trackedSolved: r.solved } : {}),
+          () => ({}),
+        )
+      : Promise.resolve({});
+    if (log) setAnalyzing(true);
+    Promise.all([video, again]).then(([v, a]) => onDone({ ...live, ...a, ...v }));
   };
 
   // Space bar works like a stackmat too; any key stops a running solve.
@@ -341,7 +355,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
       <p className="eyebrow">Step 3 · Solve</p>
       <div className={`timer ${phase}`}>
         <div ref={timeEl} className="time mono">0.00</div>
-        <div className="status">{statusText}</div>
+        <div className="status">{analyzing ? "Analyzing your solve…" : statusText}</div>
       </div>
       <div className="scan-layout">
         <CameraStage stream={stream} onFrame={onFrame} onPointer={onPointer} />
@@ -383,8 +397,9 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
           </div>
           {source === "camera" && (
             <p className="muted small">
-              The cube is found wherever it is in view (purple grid). Keep one face toward the camera and turn
-              deliberately with short pauses. {!means && "Scan the cube first for reliable colors."}
+              The cube is found wherever it is in view (purple grid). Tracking works best when the camera sees the
+              cube corner-on, a little from above: the front, the top and one side at once, so back turns show up
+              on the sides. Brief pauses between turns help. {!means && "Scan the cube first for reliable colors."}
             </p>
           )}
           <p className="muted small">

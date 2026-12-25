@@ -2,9 +2,10 @@
 //   BENCH=1 npm run bench                 (every clip)
 //   BENCH=feliks-4.22 npm run bench       (one clip)
 // See tests/videoBench.ts for where videos and detection caches live.
+import { rmSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { applyMoves, parseAlg, solved } from "../src/cube/model";
-import { calibrate, CLIPS, detect, scanLike, score, Score } from "./videoBench";
+import { autoScramble, calibrate, CLIPS, detect, scanLike, score, Score } from "./videoBench";
 
 const BENCH = process.env.BENCH;
 (BENCH ? describe : describe.skip)("tracker on real solve videos", () => {
@@ -13,6 +14,7 @@ const BENCH = process.env.BENCH;
     const rows: Score[] = [];
     for (const clip of clips) {
       const { det, frameDir } = await detect(clip);
+      if (clip.scramble === "AUTO") clip.scramble = autoScramble(det, clip.moves);
       const means = process.env.CAL === "start" ? calibrate(det, applyMoves(solved(), parseAlg(clip.scramble))) : scanLike(det, clip);
       const r = score(clip, det, means, !!process.env.EVENTS);
       rows.push(r);

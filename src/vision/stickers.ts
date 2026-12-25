@@ -639,6 +639,14 @@ export class LiveFaceDetector {
       );
       if (keep) front = keep;
     }
+    // A camera sits above the cube, never below it: if a well-seen face lies right below the
+    // front in the picture, the "front" is really the top face, seen from above.
+    const below = faces.find((f) => {
+      if (f === front || f.seen < 6 || area(f) < 0.45 * area(front)) return false;
+      const dx = f.centers[4].x - front.centers[4].x, dy = f.centers[4].y - front.centers[4].y;
+      return dy > Math.abs(dx) && dy > front.stickerSize * 1.5;
+    });
+    if (below) front = below;
     const norm = (p: P) => ({ x: p.x / img.width, y: p.y / img.height });
     const live = (f: Fit) => ({
       centers: f.centers.map(norm),

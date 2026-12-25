@@ -149,7 +149,7 @@ function relocalize(hyps: Hyp[], pos: number[], col: number[], wt: number[], dep
 
 export class MoveTracker {
   /** how many unseen turns the search tries when lost (5 is fine offline, slow live) */
-  static relocalizeDepth = 4;
+  static relocalizeDepth = 3;
   /**
    * Hypotheses kept after each reading. Live, 40 keeps up with the camera; analysing a recording
    * afterwards can keep far more, so a turn that was invisible at the time (a B turn seen only from

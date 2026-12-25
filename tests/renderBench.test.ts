@@ -35,6 +35,10 @@ const SCENARIOS: Scenario[] = [
   { name: "steady-corner", tps: 4, fps: 30, cam: { lat: 30, lon: 35 }, fingers: true, glare: 0.25, lookahead: 0.5 },
   { name: "fast-front", tps: 7, fps: 30, cam: { lat: 18, lon: 12 }, fingers: true, lookahead: 0.3 },
   { name: "fast-front-60", tps: 7, fps: 60, cam: { lat: 18, lon: 12 }, fingers: true, lookahead: 0.3 },
+  { name: "slow-corner", tps: 2, fps: 30, cam: { lat: 30, lon: 35 }, fingers: true, glare: 0.25, lookahead: 0.8 },
+  { name: "fast-corner", tps: 7, fps: 30, cam: { lat: 30, lon: 35 }, fingers: true, glare: 0.25, lookahead: 0.3 },
+  { name: "fast-corner-60", tps: 7, fps: 60, cam: { lat: 30, lon: 35 }, fingers: true, glare: 0.25, lookahead: 0.3 },
+  { name: "steady-above", tps: 4, fps: 30, cam: { lat: 40, lon: 20, roll: 8 }, fingers: true, glare: 0.35, lookahead: 0.5 },
 ];
 
 function rng(seed: number) {
@@ -79,7 +83,7 @@ const RENDER = process.env.RENDER;
     const rows: (Score & { sc: string })[] = [];
     const seeds = Number(process.env.SEEDS ?? 2);
     for (const sc of SCENARIOS.filter((s) => RENDER === "1" || s.name === RENDER))
-      for (let seed = 1; seed <= seeds; seed++) {
+      for (let seed = Number(process.env.SEED0 ?? 1); seed <= seeds; seed++) {
         const r = rng(seed * 7919);
         const scramble = randomScramble(21, r);
         const start = applyMoves(solved(), scramble);

@@ -154,6 +154,37 @@ export function scanLike(det: Detected, clip: Clip): Lab[] {
   return means;
 }
 
+/**
+ * For an algorithm demo (the cube starts in the case the algorithm solves): the case as a
+ * scramble, picking the AUF and hold that fit the first frames best.
+ */
+export function autoScramble(det: Detected, alg: string): string {
+  const inv = (m: string) => (m.endsWith("'") ? m[0] : m.endsWith("2") ? m : m + "'");
+  const caseOf = parseAlg(alg).reverse().map(inv);
+  let best = "", bm = -1;
+  for (const hold of ["", "z2", "x", "x'", "z", "z'"])
+    for (const auf of ["", "U", "U2", "U'"]) {
+      const h = hold ? [hold] : [];
+      const a = auf ? [auf] : [];
+      const scr = [...h, ...a, ...caseOf, ...a.map(inv).reverse(), ...h.map(inv)].join(" ");
+      const means = calibrate(det, applyMoves(solved(), parseAlg(scr)));
+      const start = applyMoves(solved(), parseAlg(scr));
+      let m = 0;
+      for (const f of det.frames.slice(0, Math.round(det.fps * 0.3))) {
+        if (!f.front) continue;
+        const rd = f.front.colors.map((c) => classifyLive(c, means));
+        let fm = 0;
+        for (const o of ORIENTATIONS) {
+          const s = applyMoves(start, o);
+          fm = Math.max(fm, rd.filter((c, k) => c === s[18 + k]).length);
+        }
+        m += fm;
+      }
+      if (m > bm) [best, bm] = [scr, m];
+    }
+  return best;
+}
+
 export interface Score {
   name: string;
   turns: number;
@@ -173,6 +204,7 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
   MoveTracker.maxHyps = Number(process.env.HYPS ?? 40);
   MoveTracker.relocalizeDepth = Number(process.env.DEPTH ?? 4);
   if (process.env.STALE) SolveTracking.staleMs = Number(process.env.STALE);
+  SolveTracking.duringChecks = process.env.DURING !== "0";
   const st = new SolveTracking(start, means);
   let events = 0;
   const truthKeys: string[] = [heldKey(start)];
