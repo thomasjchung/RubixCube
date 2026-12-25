@@ -6,7 +6,7 @@
 
 import type { State } from "../cube/model";
 import { classifyLive, rgbToLab, type Lab, type RGB } from "./colors";
-import { coveredByHands, MotionDetector, movedBy, type FrameMotion, type Pt, type Sample, type TurnEvent } from "./motion";
+import { coveredByHands, LAYERS, MotionDetector, movedBy, type FrameMotion, type Pt, type Sample, type TurnEvent } from "./motion";
 import { MoveTracker } from "./tracker";
 
 export interface FaceSample {
@@ -16,6 +16,8 @@ export interface FaceSample {
   colors: RGB[];
   /** stickers actually seen (the rest predicted) */
   seen: number;
+  /** per sticker, how uniform it looks (low when caught mid-turn) */
+  uniform?: number[];
 }
 
 export interface FrameInput {
@@ -52,8 +54,20 @@ const SIDE_MIN_SEEN_MOTION = 6;
 const VOTE_FRAMES = 3;
 /** per move a reading needs that no motion explains, when the motion detector was watching */
 const FREE_PENALTY = 0.6;
+/** stickers that must change for a reading to need confirming, and the frames that confirm it */
+const BIG_CHANGE = 4;
+const CONFIRM_FRAMES = 3;
+const SETTLE_FRAMES = 3;
+/** after this long without a reading, take a looser one */
+const STALE_MS = Infinity;
+/** a sticker less uniform than this is caught mid-turn (or under glare): not read */
+const MIN_UNIFORM = 0.55;
+const ROTATION_WINDOW_MS = 250;
+const CENTER_FRAMES = 4;
 
 export class SolveTracking {
+  /** after this long without a reading, take a looser one (Infinity: never) */
+  static staleMs = STALE_MS;
   readonly tracker: MoveTracker;
   readonly motion = new MotionDetector();
   /** every motion burst seen, for the solve log */
@@ -62,6 +76,14 @@ export class SolveTracking {
   /** readings of the frames of the running burst, by time */
   private prevGrid: { x: number; y: number; pitch: number } | null = null;
   private prevFront = -1;
+  private accepted: number[] | null = null;
+  private settled = 0;
+  private lastRead = 0;
+  /** last time the facing center's color changed, and the center color that was steady before */
+  private rotatedAt = -1;
+  private stableCenter = -1;
+  private centerRun = { c: -1, n: 0, t: 0 };
+  private pending: { front: number[]; n: number } | null = null;
   private burstViews = new Map<number, Record<number, number[]>>();
   private frames = 0;
   private watched = 0;
@@ -80,7 +102,10 @@ export class SolveTracking {
       : [];
     for (const [f, fs, side] of faces) {
       const covered = coveredByHands(fs.centers, input.hands, input.aspect);
-      const reading = fs.colors.map((rgb, k) => (covered[k] ? -1 : classifyLive(rgb, this.means)));
+      // Under a finger, trust only a color that isn't skin-like (the finger may just be beside it).
+      const reading = fs.colors.map((rgb, k) =>
+        (covered[k] && skinLike(rgb)) || (fs.uniform && fs.uniform[k] < MIN_UNIFORM) ? -1 : classifyLive(rgb, this.means),
+      );
       if (f === 2) result.front = reading;
       if (f === 2 || fs.seen >= SIDE_MIN_SEEN) {
         view[f] = reading;
@@ -88,7 +113,9 @@ export class SolveTracking {
       }
       if (f === 2 || fs.seen >= SIDE_MIN_SEEN_MOTION)
         fs.colors.forEach((rgb, k) => {
-          if (!covered[k]) sample[f * 9 + k] = rgbToLab(rgb);
+          // Fingers sit right where layers turn, so a sticker by a finger still counts unless
+          // what was sampled is the finger itself.
+          if (!(covered[k] && skinLike(rgb))) sample[f * 9 + k] = rgbToLab(rgb);
         });
     }
 
@@ -99,7 +126,22 @@ export class SolveTracking {
       const pitch = Math.hypot((c[0].x - c[1].x) * input.aspect, c[0].y - c[1].y);
       const p = this.prevGrid;
       if (p && (Math.hypot((c[4].x - p.x) * input.aspect, c[4].y - p.y) > 0.6 * p.pitch || Math.abs(pitch / p.pitch - 1) > 0.3 || input.front.colors.length !== 9 || this.prevFront !== result.front?.[4]))
+      {
         this.motion.rebase();
+        this.settled = 0;
+      } else this.settled++;
+      // The face toward the camera changed (its center is another color): the cube was rotated,
+      // or the hold changed, which for a camera-relative tracker is the same thing.
+      // (Only once the new center has held for a few frames: a misread center is no rotation.)
+      const center = result.front?.[4] ?? -1;
+      if (center >= 0) {
+        if (center === this.centerRun.c) this.centerRun.n++;
+        else this.centerRun = { c: center, n: 1, t };
+        if (this.centerRun.n === CENTER_FRAMES) {
+          if (this.stableCenter >= 0 && center !== this.stableCenter) this.rotatedAt = this.centerRun.t;
+          this.stableCenter = center;
+        }
+      }
       this.prevGrid = { x: c[4].x, y: c[4].y, pitch };
       this.prevFront = result.front?.[4] ?? -1;
     }
@@ -128,12 +170,24 @@ export class SolveTracking {
     if (this.history.length > VOTE_FRAMES) this.history.shift();
 
     // Read the cube whenever it's still, voting each sticker over the last few frames so a single
-    // flickering sticker doesn't block (or corrupt) the reading.
-    if (!result.motion.moving && !this.motion.active && this.history.length >= 2) {
-      const voted = vote(this.history);
-      if (voted[2] && voted[2].filter((c) => c >= 0).length >= 6) {
+    // flickering sticker doesn't block (or corrupt) the reading, and only once the face grid has
+    // stayed put for a few frames (mid-rotation, the grid hops between faces and reads a mix).
+    const still = !result.motion.moving && !this.motion.active && this.history.length >= VOTE_FRAMES && this.settled >= SETTLE_FRAMES;
+    // Fast solving is never still for long: when no reading has come for a while, take what two
+    // frames agree on, leaving out the layer turning right now.
+    const stale = t - this.lastRead > SolveTracking.staleMs && this.history.length >= 2 && this.settled >= 1;
+    if (still || stale) {
+      let voted = vote(still ? this.history : this.history.slice(-2));
+      if (!still && result.motion.moving && result.motion.layer) {
+        const moving = movedBy(result.motion.layer);
+        voted = Object.fromEntries(Object.entries(voted).map(([f, cs]) => [f, cs.map((c, k) => (moving[Number(f) * 9 + k] ? -1 : c))]));
+      }
+      if (voted[2] && voted[2].filter((c) => c >= 0).length >= 6 && (stale || this.confirmed(voted[2]))) {
         this.tracker.observe(voted, t, FREE_PENALTY * (this.watched / Math.max(1, this.frames)));
         this.frames = this.watched = 0;
+        this.accepted = voted[2];
+        this.lastRead = t;
+        this.pending = null;
       }
     }
     return result;
@@ -148,10 +202,40 @@ export class SolveTracking {
     return this.tracker.liveNotation();
   }
 
+  /**
+   * A reading very different from the last one believed has to hold for a few frames first: a
+   * face grid that slid onto the wrong stickers (fingers, a face at an angle) gives a reading that
+   * looks like many turns, but only for a frame or two.
+   */
+  private confirmed(front: number[]): boolean {
+    const differs = (a: number[], b: number[]) => a.filter((c, k) => c >= 0 && b[k] >= 0 && c !== b[k]).length;
+    if (!this.accepted || differs(front, this.accepted) < BIG_CHANGE) {
+      this.pending = null;
+      return true;
+    }
+    if (this.pending && differs(front, this.pending.front) <= 1) this.pending.n++;
+    else this.pending = { front, n: 1 };
+    return this.pending.n >= CONFIRM_FRAMES;
+  }
+
   private turned(ev: TurnEvent) {
+    // Motion around a change of the facing center is a rotation, whatever layer pattern the
+    // frames happened to show while the grid hopped from face to face.
+    if (this.rotatedAt >= 0 && ev.t0 - ROTATION_WINDOW_MS <= this.rotatedAt && this.rotatedAt <= ev.t1 + ROTATION_WINDOW_MS) {
+      const rot = LAYERS.map((b) => "xyz".includes(b));
+      const z = ev.p.reduce((a, p, l) => a + (rot[l] ? p : 0), 0) || 1;
+      ev = { ...ev, p: ev.p.map((p, l) => (rot[l] ? (0.6 * (p / z + 1 / 3)) / 2 : 0.1 * p)), pNone: 0.3 };
+    }
     this.events.push(ev);
     this.tracker.motion(ev);
   }
+}
+
+/** Skin seen by a webcam: light, warm, and much less saturated than an orange or red sticker. */
+export function skinLike(rgb: RGB): boolean {
+  const [L, a, b] = rgbToLab(rgb);
+  const c = Math.hypot(a, b), h = (Math.atan2(b, a) * 180) / Math.PI;
+  return L > 40 && c > 8 && c < 48 && h > 20 && h < 80;
 }
 
 /** Per sticker, the color most of the frames agree on (-1 without a majority). */
@@ -161,7 +245,7 @@ function vote(history: Record<number, number[]>[]): Record<number, number[]> {
   for (const key of Object.keys(latest)) {
     const f = Number(key);
     const frames = history.map((h) => h[f]).filter(Boolean);
-    const need = frames.length >= 3 ? 2 : frames.length;
+    const need = frames.length;
     out[f] = latest[f].map((_, k) => {
       const counts = new Map<number, number>();
       for (const fr of frames) counts.set(fr[k], (counts.get(fr[k]) ?? 0) + 1);

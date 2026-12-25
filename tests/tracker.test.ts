@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { applyMoves, solved, isSolved, applyMove } from "../src/cube/model";
 import { exampleSolve } from "../src/cube/analysis";
 import { MoveTracker } from "../src/vision/tracker";
+if (process.env.CAP) MoveTracker.outlierCap = Number(process.env.CAP);
 import { randomScramble } from "../src/cube/scramble";
 
 function rng(seed: number) {

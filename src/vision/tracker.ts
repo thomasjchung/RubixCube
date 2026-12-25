@@ -21,6 +21,12 @@ const MISMATCH_COST = 2.5; // a front-face sticker that doesn't match
 const SIDE_MISMATCH_COST = 1.5; // side faces are seen at an angle and read less reliably
 const CENTER_MISMATCH_COST = 6;
 const MAX_HYPS = 40;
+/**
+ * Most a single reading can cost a hypothesis. A misdetected face (the grid slid onto the wrong
+ * stickers for a frame or two) mismatches everywhere; without a cap, the right hypothesis would
+ * lose to whatever invented moves happen to explain the bad reading, and never catch up.
+ */
+const OUTLIER_CAP = 5;
 /** hypotheses kept between readings, while turns are only seen as motion */
 const MAX_PENDING = 600;
 /** hypotheses extended by two unseen moves at a reading (the rest by at most one) */
@@ -28,7 +34,7 @@ const DEEP_HYPS = 40;
 // Motion evidence: a turn the motion detector saw costs less than one invented to explain a
 // reading, and ignoring a burst (it was a hand, not a turn) costs a little.
 const GUIDED_WEIGHT = 0.7;
-const SKIP_COST = 1.2;
+const SKIP_COST = 0.8;
 /** beam for replaying the motion since the last good reading, when lost */
 const WIDE_BEAM = 4000;
 
@@ -87,7 +93,72 @@ interface Hyp {
   cost: number;
 }
 
+const FACE_TURNS = ["U", "R", "F", "D", "L", "B"].flatMap((f) => [f, f + "'", f + "2"]);
+const OPPOSITE: Record<string, string> = { U: "D", D: "U", R: "L", L: "R", F: "B", B: "F" };
+/** Each hold as one permutation (applied after the turns), with the rotation that makes it. */
+const HOLDS = ORIENTATIONS.map((rot) => ({ rot, src: applyMoves(Uint8Array.from({ length: 54 }, (_, i) => i), rot) }));
+
+/**
+ * Depth-first search over up to `depth` face turns from each of `hyps`, comparing the reading
+ * under every hold. Returns the best explanations that beat `bound` (mismatch).
+ */
+function relocalize(hyps: Hyp[], pos: number[], col: number[], wt: number[], depth: number, bound: number) {
+  const out: { hyp: Hyp; seq: string[]; mis: number }[] = [];
+  const idx = HOLDS.map((h) => pos.map((p) => h.src[p]));
+  const levels = Array.from({ length: depth + 1 }, () => new Uint8Array(54));
+  const path: string[] = [];
+  let worst = bound - 0.01;
+  const keep = 12;
+  const visit = (hyp: Hyp, s: Uint8Array, d: number) => {
+    if (d > 0) {
+      for (let o = 0; o < idx.length; o++) {
+        const ix = idx[o];
+        let m = 0;
+        for (let n = 0; n < ix.length && m <= worst; n++) if (s[ix[n]] !== col[n]) m += wt[n];
+        if (m > worst) continue;
+        out.push({ hyp, seq: [...path, ...HOLDS[o].rot], mis: m });
+        if (out.length > keep * 4) {
+          out.sort((a, b) => a.mis + a.seq.length - (b.mis + b.seq.length));
+          out.length = keep;
+          worst = Math.min(worst, out[out.length - 1].mis);
+        }
+      }
+    }
+    if (d === depth) return;
+    const last = path[path.length - 1]?.[0];
+    const next = levels[d + 1];
+    for (const mv of FACE_TURNS) {
+      const f = mv[0];
+      if (f === last) continue;
+      // opposite faces commute: only try them in one order
+      if (last && OPPOSITE[f] === last && "URF".includes(f)) continue;
+      const src = MOVE_PERMS.get(mv)!.src;
+      for (let i = 0; i < 54; i++) next[i] = s[src[i]];
+      path.push(mv);
+      visit(hyp, next, d + 1);
+      path.pop();
+    }
+  };
+  for (const h of hyps) {
+    levels[0].set(h.state);
+    visit(h, levels[0], 0);
+  }
+  out.sort((a, b) => a.mis + a.seq.length - (b.mis + b.seq.length));
+  return out.slice(0, keep);
+}
+
 export class MoveTracker {
+  /** how many unseen turns the search tries when lost (5 is fine offline, slow live) */
+  static relocalizeDepth = 4;
+  /**
+   * Hypotheses kept after each reading. Live, 40 keeps up with the camera; analysing a recording
+   * afterwards can keep far more, so a turn that was invisible at the time (a B turn seen only from
+   * the front) survives as an alternative until a later reading shows which happened.
+   */
+  static maxHyps = MAX_HYPS;
+  /** most one reading can cost (see OUTLIER_CAP) */
+  static outlierCap = OUTLIER_CAP;
+
   private hyps: Hyp[];
   private lastObs = "";
   /** hypotheses after the last reading that fit well, and what happened since */
@@ -116,7 +187,7 @@ export class MoveTracker {
   }
 
   private extend(hyps: Hyp[], ev: TurnEvent, beam: number): Hyp[] {
-    const opts: { moves: string[]; cost: number }[] = [{ moves: [], cost: SKIP_COST - GUIDED_WEIGHT * Math.log(Math.max(ev.pNone, 0.02)) * 0.5 }];
+    const opts: { moves: string[]; cost: number }[] = [{ moves: [], cost: SKIP_COST - 0.25 * Math.log(Math.max(ev.pNone, 0.05)) }];
     const ranked = LAYERS.map((b, l) => [b, ev.p[l]] as const).sort((a, b) => b[1] - a[1]);
     // The likeliest layers, plus every layer on the most likely one's axis (a U turn blurred by
     // a finger can look like y), each at least a little likely.
@@ -209,6 +280,9 @@ export class MoveTracker {
   /** Best hypotheses after a reading, each extended by the moves that best explain it. */
   private explain(hyps: Hyp[], view: View, t: number, freePenalty: number, deep = DEEP_HYPS): { next: Hyp[]; mis: number } | null {
     const { pos, col, wt } = flatten(view);
+    // A reading of many stickers (front and sides) that disagrees is real evidence; a front-only
+    // one that disagrees is as likely a grid that slid. Cap accordingly.
+    const cap = Math.max(MoveTracker.outlierCap, 0.2 * wt.reduce((a, b) => a + b, 0));
     const mismatch = (s: State, src: Uint8Array) => {
       let m = 0;
       for (let n = 0; n < pos.length; n++) if (s[src[pos[n]]] !== col[n]) m += wt[n];
@@ -224,7 +298,7 @@ export class MoveTracker {
         const base = h.cost + sq.cost + freePenalty * sq.moves.length;
         if (base > floor + 14) continue;
         const mis = mismatch(h.state, sq.src);
-        const cost = base + mis;
+        const cost = base + Math.min(mis, cap);
         if (cost > floor + 14) continue;
         floor = Math.min(floor, cost);
         cands.push({ hyp: h, seq: sq.moves, cost, mis });
@@ -245,7 +319,7 @@ export class MoveTracker {
             for (const c of CHEAP_MOVES) {
               if (b[0] === c[0]) continue;
               const mis = mismatch(s2, MOVE_PERMS.get(c)!.src);
-              const cost = h.cost + MOVE_COST(a) + MOVE_COST(b) + MOVE_COST(c) + 3 * freePenalty + mis;
+              const cost = h.cost + MOVE_COST(a) + MOVE_COST(b) + MOVE_COST(c) + 3 * freePenalty + Math.min(mis, cap);
               if (cost < cands[cands.length - 1].cost) cands.push({ hyp: h, seq: [a, b, c], cost, mis });
             }
           }
@@ -253,10 +327,18 @@ export class MoveTracker {
       cands.sort((p, q) => p.cost - q.cost);
     }
 
+    // Still nothing fits: several turns went by unseen (a fast run of turns, the cube hidden
+    // while being picked up). Search deeper from the best few guesses, allowing any change of hold.
+    if (cands[0].mis > 2 * MISMATCH_COST && MoveTracker.relocalizeDepth > 3) {
+      const found = relocalize(hyps.slice(0, 3), pos, col, wt, MoveTracker.relocalizeDepth, cands[0].mis);
+      for (const f of found) cands.push({ hyp: f.hyp, seq: f.seq, cost: f.hyp.cost + f.seq.length * (1 + freePenalty) + Math.min(f.mis, cap), mis: f.mis });
+      cands.sort((p, q) => p.cost - q.cost);
+    }
+
     const next: Hyp[] = [];
     const seen = new Set<string>();
     for (const c of cands) {
-      if (next.length >= MAX_HYPS) break;
+      if (next.length >= MoveTracker.maxHyps) break;
       const state = applyMoves(c.hyp.state, c.seq);
       const k = stateKey(state);
       if (seen.has(k)) continue;

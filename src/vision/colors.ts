@@ -117,13 +117,30 @@ export function classifyScan(samples: RGB[]): { colors: Uint8Array; means: Lab[]
   return { colors, means };
 }
 
+/**
+ * Distance for telling sticker colors apart under uneven light. Glare and shade change a sticker's
+ * lightness and saturation far more than its hue (green under a lamp turns mint, not white), so
+ * lightness counts little, saturation some, hue most; except that white is told apart from the
+ * other colors precisely by having no saturation.
+ */
+export function stickerDist(a: Lab, m: Lab): number {
+  const ca = Math.hypot(a[1], a[2]), cm = Math.hypot(m[1], m[2]);
+  const dl = (a[0] - m[0]) * 0.3;
+  if (cm < 15) return Math.hypot(dl, (ca - cm) * 1.2); // the white (or gray) class
+  // hue difference in chroma units: 2·sqrt(C1·C2)·sin(Δh/2)
+  const dh = Math.abs(Math.atan2(a[2], a[1]) - Math.atan2(m[2], m[1]));
+  const ang = Math.min(dh, 2 * Math.PI - dh);
+  const dH = 2 * Math.sqrt(ca * cm) * Math.sin(ang / 2);
+  return Math.hypot(dl, (ca - cm) * 0.45, dH);
+}
+
 /** Classify one live sample against calibrated means; -1 when unsure (e.g. a finger is covering it). */
 export function classifyLive(rgb: RGB, means: Lab[]): number {
   const lab = rgbToLab(rgb);
-  const d = means.map((m) => labDist(lab, m)).map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
+  const d = means.map((m) => stickerDist(lab, m)).map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
   const [best, second] = d;
-  if (best[0] > 28) return -1;
-  if (best[0] > second[0] * 0.65) return -1;
+  if (best[0] > 30) return -1;
+  if (best[0] > second[0] * 0.7) return -1;
   return best[1];
 }
 
@@ -133,3 +150,28 @@ export const DEFAULT_MEANS: Lab[] = (
 ).map(rgbToLab);
 
 export const rgbCss = ([r, g, b]: RGB) => `rgb(${r},${g},${b})`;
+
+/**
+ * Estimate the six sticker colors from many unlabeled samples (k-means in Lab, started from the
+ * defaults so each cluster keeps its color). For video without a scan; samples far from every
+ * cluster (fingers, background) are ignored.
+ */
+export function autoCalibrate(samples: RGB[], start: Lab[] = DEFAULT_MEANS, iterations = 12): Lab[] {
+  const labs = samples.map(rgbToLab);
+  let means = start.map((m) => [...m] as Lab);
+  for (let it = 0; it < iterations; it++) {
+    const sums = means.map(() => [0, 0, 0, 0]);
+    for (const l of labs) {
+      let best = -1, bd = 45;
+      means.forEach((m, c) => {
+        const d = labDist(l, m);
+        if (d < bd) [best, bd] = [c, d];
+      });
+      if (best < 0) continue;
+      const s = sums[best];
+      s[0] += l[0]; s[1] += l[1]; s[2] += l[2]; s[3]++;
+    }
+    means = means.map((m, c) => (sums[c][3] >= 5 ? ([sums[c][0] / sums[c][3], sums[c][1] / sums[c][3], sums[c][2] / sums[c][3]] as Lab) : m));
+  }
+  return means;
+}

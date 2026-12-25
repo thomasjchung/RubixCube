@@ -295,8 +295,8 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
           }
           if (t.phase === "running" && st.tracking) {
             const input: FrameInput = {
-              front: { centers: geo.centers, colors: rgbs, seen: det?.seen ?? 9 },
-              sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen })),
+              front: { centers: geo.centers, colors: rgbs, seen: det?.seen ?? 9, uniform: det?.uniform },
+              sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen, uniform: sd.uniform })),
               hands,
               aspect: t.aspect,
             };
@@ -407,8 +407,9 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
 /** Round coordinates and colors so a solve log stays small. */
 function roundInput(i: FrameInput): FrameInput {
   const pt = (p: { x: number; y: number }) => ({ x: Math.round(p.x * 1e4) / 1e4, y: Math.round(p.y * 1e4) / 1e4 });
-  const face = <F extends { centers: { x: number; y: number }[]; colors: RGB[] }>(f: F): F => ({
+  const face = <F extends { centers: { x: number; y: number }[]; colors: RGB[]; uniform?: number[] }>(f: F): F => ({
     ...f,
+    uniform: f.uniform?.map((u) => Math.round(u * 100) / 100),
     centers: f.centers.map(pt),
     colors: f.colors.map((c) => c.map(Math.round) as RGB),
   });

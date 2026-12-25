@@ -1,0 +1,23 @@
+[
+  {
+    "name": "feliks-4.22",
+    "url": "https://www.youtube.com/watch?v=NevGDFBfQGw",
+    "from": 10.0,
+    "to": 15,
+    "crop": "480:560:400:160",
+    "fps": 60,
+    "scramble": "R2 L' F2 D2 F' D L2 B' D L U B2 U B2 D2 L2 D' F2 D",
+    "moves": "F' R' D' R y R U' R' u' U' R U R' y' L' U2 L U' L' U L d U R' U' R U R' U' R U' R U2' R' R' F R F' R U2' R'",
+    "note": "Cube for Cambodia 2018 WR; reconstruction by Brest (cubesolv.es/solve/5273)"
+  },
+  {
+    "name": "feliks-5.33",
+    "url": "local: the compilation he sent (~/Downloads/Speedcubing.mp4), first clip",
+    "from": 1.0,
+    "to": 7.6,
+    "fps": 24,
+    "scramble": "R' L2 F2 R2 U F L' B2 D' B2 U2 B2 D2 L' F2 R2 U2 R2 U2",
+    "moves": "y' x' R2' U' L2 y' R D R U R' U R U R' y R U2' R' U R U' R' R' U R U R' U R U' R' U R U' L F' L' U' L U F U' L' U'",
+    "note": "Melbourne Winter 2014, DNF (corner twist); reconstruction by Brest"
+  }
+]

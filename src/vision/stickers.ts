@@ -525,6 +525,30 @@ export function sampleAt(img: Img, pts: P[], radius: number): [number, number, n
   });
 }
 
+/**
+ * How uniform each sticker looks: the share of pixels in a patch a bit wider than the sampling
+ * one that are close to the patch's median color. A sticker caught mid-turn (half of it slid
+ * under its neighbour, or smeared by motion blur) scores low.
+ */
+export function sampleUniformity(img: Img, pts: P[], radius: number): number[] {
+  const rad = Math.max(2, Math.round(radius * 1.6));
+  const step = rad > 6 ? 2 : 1;
+  return pts.map(({ x, y }) => {
+    const px: number[] = [];
+    for (let dy = -rad; dy <= rad; dy += step)
+      for (let dx = -rad; dx <= rad; dx += step) {
+        const qx = Math.min(img.width - 1, Math.max(0, Math.round(x + dx)));
+        const qy = Math.min(img.height - 1, Math.max(0, Math.round(y + dy)));
+        px.push((qy * img.width + qx) * 4);
+      }
+    const ch = (o: number) => px.map((k) => img.data[k + o]).sort((a, b) => a - b)[px.length >> 1];
+    const m = [ch(0), ch(1), ch(2)];
+    let near = 0;
+    for (const k of px) if (Math.abs(img.data[k] - m[0]) + Math.abs(img.data[k + 1] - m[1]) + Math.abs(img.data[k + 2] - m[2]) < 70) near++;
+    return near / px.length;
+  });
+}
+
 export interface LiveFace {
   /** sticker centers and outer corners as fractions of the frame (raw, unmirrored) */
   centers: P[];
@@ -535,6 +559,8 @@ export interface LiveFace {
   radius: number;
   /** turned to match a neighbouring face's center */
   oriented?: boolean;
+  /** per sticker, how uniform it looks (low mid-turn); see sampleUniformity */
+  uniform?: number[];
 }
 
 /** Turn a fixed square (fractions of the frame) into face geometry, for the fallback grid. */
@@ -549,8 +575,22 @@ export function squareFace(box: { x: number; y: number; w: number; h: number }):
  * Detection for live video: remembers the last face for a few frames so a single missed
  * frame (motion blur, a finger passing) doesn't make the grid flicker.
  */
+/** frames a far-away grid must hold before it replaces the current one, and the most frames the current one is kept meanwhile */
+const SWITCH_FRAMES = 5;
+/**
+ * The face kept as the front while it still looks at least this big next to the most head-on
+ * one. A cube seen corner-on doesn't flip between two fronts, but a turned-away face (after a
+ * y rotation, say) gives way: the tracker reads the front as the face toward the camera.
+ */
+const FRONT_KEEP = 0.75;
+const HOLD_FRAMES = 15;
+
 export class LiveFaceDetector {
   private last: LiveFace | null = null;
+  private held: LiveView | null = null;
+  private heldAge = 0;
+  private candidate: LiveView | null = null;
+  private switching = 0;
   private missed = 0;
   /** sticker-like outlines in the latest frame (for "keep your fingers off the face" hints) */
   candidates = 0;
@@ -595,7 +635,7 @@ export class LiveFaceDetector {
     let front = faces[0];
     if (isFront) {
       const keep = faces.find(
-        (f) => f.seen >= 6 && area(f) >= 0.5 * area(faces[0]) && isFront(sampleAt(img, [f.centers[4]], f.stickerSize * 0.25)[0]),
+        (f) => f.seen >= 6 && area(f) >= FRONT_KEEP * area(faces[0]) && isFront(sampleAt(img, [f.centers[4]], f.stickerSize * 0.25)[0]),
       );
       if (keep) front = keep;
     }
@@ -604,13 +644,56 @@ export class LiveFaceDetector {
       centers: f.centers.map(norm),
       corners: f.corners.map(norm),
       colors: sampleAt(img, f.centers, f.stickerSize * 0.25),
+      uniform: sampleUniformity(img, f.centers, f.stickerSize * 0.25),
       seen: f.seen,
       radius: f.stickerSize * 0.25,
     });
-    this.last = live(front);
+    const found: LiveView = { ...live(front), sides: sidesOf(front, faces).map(({ side, face }) => ({ side, ...live(face) })) };
+    const view = this.steady(img, found, candidates);
+    this.last = view;
     this.missed = 0;
-    const sides = sidesOf(front, faces).map(({ side, face }) => ({ side, ...live(face) }));
-    return { ...this.last, sides };
+    return view;
+  }
+
+  /**
+   * Keep the grid where the face was while a layer turns. Mid-turn, half a layer is tilted and
+   * the best 3x3 fit hops to another window of stickers (part of the top face, the turning row),
+   * which would make every sticker look changed. A grid far from the previous one is believed
+   * only once it has held for a few frames (the cube really moved, or was rotated); until then
+   * the previous grid is sampled again in the new frame.
+   */
+  private steady(img: Img, found: LiveView, stickers: Sticker[]): LiveView {
+    const held = this.held;
+    const pitch = (v: LiveFace) => Math.hypot((v.centers[0].x - v.centers[1].x) * img.width, (v.centers[0].y - v.centers[1].y) * img.height);
+    const far = (a: LiveFace, b: LiveFace) =>
+      Math.hypot((a.centers[4].x - b.centers[4].x) * img.width, (a.centers[4].y - b.centers[4].y) * img.height) > 0.6 * pitch(b) ||
+      Math.abs(pitch(a) / pitch(b) - 1) > 0.3;
+    // How many of a grid's cells hold a sticker-like outline in this frame.
+    const support = (v: LiveFace) => {
+      const r = 0.35 * pitch(v);
+      return v.centers.filter((c) => stickers.some((st) => Math.hypot(st.c.x - c.x * img.width, st.c.y - c.y * img.height) < r)).length;
+    };
+    if (held && far(found, held) && this.heldAge < HOLD_FRAMES) {
+      // The face is still where it was (a fit that slid a row over, around a finger, is no move).
+      const stays = support(held) >= support(found);
+      this.switching = !stays && this.candidate && !far(found, this.candidate) ? this.switching + 1 : stays ? 0 : 1;
+      this.candidate = found;
+      if (this.switching < SWITCH_FRAMES) {
+        if (!stays) this.heldAge++;
+        const px = (v: LiveFace) => v.centers.map((p) => ({ x: p.x * img.width, y: p.y * img.height }));
+        return {
+          ...held,
+          colors: sampleAt(img, px(held), held.radius),
+          uniform: sampleUniformity(img, px(held), held.radius),
+          sides: held.sides.map((sd) => ({ ...sd, colors: sampleAt(img, px(sd), sd.radius), uniform: sampleUniformity(img, px(sd), sd.radius) })),
+        };
+      }
+    }
+    this.held = found;
+    this.heldAge = 0;
+    this.switching = 0;
+    this.candidate = null;
+    return found;
   }
 
   private remembered(img: Img): LiveFace | null {

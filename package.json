@@ -11,7 +11,9 @@
     "typecheck": "tsc -b",
     "detect": "vitest run tests/detectFrames.test.ts --silent=false",
     "replay": "vitest run tests/replayLog.test.ts --silent=false",
-    "replay-video": "vitest run tests/replayVideo.test.ts --silent=false"
+    "replay-video": "vitest run tests/replayVideo.test.ts --silent=false",
+    "bench": "vitest run tests/benchmark.test.ts --silent=false",
+    "bench-render": "vitest run tests/renderBench.test.ts --silent=false"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.1.1",
