@@ -113,3 +113,5 @@ article.stage header { display: flex; justify-content: space-between; align-item
 .replay-moves .mv.done { color: var(--text); }
 .replay-moves .mv.rot { color: #b9a5ff; }
 .replay-moves .mv.cur { background: var(--accent); border-color: var(--accent); color: #fff; }
+label.check { display: flex; gap: 6px; align-items: baseline; margin: 8px 0; }
+label.check input { width: auto; }

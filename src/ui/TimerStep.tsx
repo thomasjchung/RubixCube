@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { HandLandmarker } from "@mediapipe/tasks-vision";
 import type { TimedMove } from "../cube/analysis";
-import { COLOR_HEX, normalizeMove, simplify, State } from "../cube/model";
+import { COLOR_HEX, mirrorY2, normalizeMove, simplify, State } from "../cube/model";
 import { classifyLive, DEFAULT_MEANS, grabFrame, Lab, RGB, sampleGrid } from "../vision/colors";
 import { FaceTracker } from "../vision/cubeFinder";
 import { HandTimer, STOP_R, TimerMode, TimerPhase } from "../vision/handTimer";
@@ -29,6 +29,27 @@ export interface SolveResult {
 }
 
 const MODE_KEY = "cfop-coach-timer-mode";
+const FACING_KEY = "cfop-coach-camera-facing";
+
+/** Whether the camera looks at you across the cube (a webcam in front of you), not over your shoulder. */
+function cameraFacesYou(): boolean {
+  try {
+    return localStorage.getItem(FACING_KEY) !== "behind";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The tracker names turns from the camera's side: the face toward the camera is its F, and its R is
+ * on the camera's right. Facing the camera, you see the cube from the other side (that face is your
+ * B, your right is the camera's left), so name every turn from there instead: a y2, then each turn
+ * mirrored to the other side.
+ */
+function solverView(moves: TimedMove[]): TimedMove[] {
+  if (!moves.length || !cameraFacesYou()) return moves;
+  return [{ move: "y2", t: 0 }, ...moves.map((m) => ({ ...m, move: mirrorY2(m.move) }))];
+}
 
 interface Props {
   stream: MediaStream;
@@ -60,6 +81,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const [live, setLive] = useState<string[]>([]);
   const [motion, setMotion] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
+  const [facing, setFacing] = useState(cameraFacesYou);
   const [smart, setSmart] = useState<SmartPuzzle | null>(null);
   const timeEl = useRef<HTMLDivElement>(null);
 
@@ -134,7 +156,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     let trackedSolved = false;
     if (source === "camera" && st.tracking) {
       const r = st.tracking.finish(ms);
-      moves = r.moves;
+      moves = solverView(r.moves);
       trackedSolved = r.solved;
     } else if (source === "smart") moves = st.smartMoves;
     const log = st.log ? { ...st.log, moves, ms } : undefined;
@@ -154,7 +176,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     // slower search live tracking can't afford, and keep whichever got the cube solved.
     const again = log && log.frames.length
       ? retrackInWorker(log).then(
-          (r) => (r.solved || !trackedSolved ? { moves: r.moves, trackedSolved: r.solved } : {}),
+          (r) => (r.solved || !trackedSolved ? { moves: solverView(r.moves), trackedSolved: r.solved } : {}),
           () => ({}),
         )
       : Promise.resolve({});
@@ -243,7 +265,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
       st.lastLayer = layer;
       setMotion(layer);
     }
-    const notation = st.tracking!.liveNotation();
+    const notation = simplify(solverView(st.tracking!.tracker.best().moves).map((x) => x.move));
     setLive((prev) => (prev.join(" ") === notation.join(" ") ? prev : notation));
   };
 
@@ -395,6 +417,24 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
               Off — I'll type it
             </button>
           </div>
+          {source === "camera" && (
+            <label className="muted small check">
+              <input
+                type="checkbox"
+                checked={facing}
+                disabled={locked}
+                onChange={(e) => {
+                  setFacing(e.target.checked);
+                  try {
+                    localStorage.setItem(FACING_KEY, e.target.checked ? "facing" : "behind");
+                  } catch {
+                    /* storage unavailable */
+                  }
+                }}
+              />{" "}
+              The camera faces me (uncheck for a camera over my shoulder), so moves are named as I see them
+            </label>
+          )}
           {source === "camera" && (
             <p className="muted small">
               The cube is found wherever it is in view (purple grid). Tracking works best when the camera sees the

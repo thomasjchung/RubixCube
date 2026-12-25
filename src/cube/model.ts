@@ -172,6 +172,18 @@ export function applyMoves(s: State, moves: string[] | string): State {
   return s;
 }
 
+/**
+ * The same physical turn named from the other side of the cube (after a y2): R and L swap, F and
+ * B swap, and turns about the x and z axes (x, z, M, S) reverse direction.
+ */
+export function mirrorY2(mv: string): string {
+  const swap: Record<string, string> = { R: "L", L: "R", F: "B", B: "F", r: "l", l: "r", f: "b", b: "f" };
+  const b = mv[0];
+  if (swap[b]) return swap[b] + mv.slice(1);
+  if ("xzMS".includes(b)) return invertMove(mv);
+  return mv;
+}
+
 export function invertMove(mv: string): string {
   if (mv.endsWith("2")) return mv;
   if (mv.endsWith("'")) return mv.slice(0, -1);

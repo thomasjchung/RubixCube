@@ -65,3 +65,11 @@ describe("model", () => {
     expect(applyMove(solved(), "R2")).toBeTruthy();
   });
 });
+
+describe("mirrorY2", () => {
+  it("names the same turn from the other side", async () => {
+    const { mirrorY2, MOVE_PERMS, applyMoves: am, solved: sv, statesEqual } = await import("../src/cube/model");
+    const s = am(sv(), "R U F' D2 L B'".split(" "));
+    for (const mv of MOVE_PERMS.keys()) expect(statesEqual(am(s, ["y2", mirrorY2(mv)]), am(s, [mv, "y2"])), mv).toBe(true);
+  });
+});
