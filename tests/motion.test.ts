@@ -56,7 +56,7 @@ function* simulate(start: State, moves: string[], r: () => number, o: SimOpts, s
         if (r() < 0.02) c = PALETTE[Math.floor(r() * 6)]; // glare / misread
         colors.push(jitter(c));
       }
-      return { centers: GRID, colors, seen: 9 };
+      return { centers: GRID, colors, seen: 9, uniform: Array(9).fill(1) };
     };
     const withSides = r() < o.sides;
     const input: FrameInput = {
