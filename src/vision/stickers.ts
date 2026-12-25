@@ -673,9 +673,18 @@ export class LiveFaceDetector {
   private steady(img: Img, found: LiveView, stickers: Sticker[]): LiveView {
     const held = this.held;
     const pitch = (v: LiveFace) => Math.hypot((v.centers[0].x - v.centers[1].x) * img.width, (v.centers[0].y - v.centers[1].y) * img.height);
+    // In-plane angle of a grid's rows (folded to a quarter turn: a grid read from another corner is the same grid).
+    const angle = (v: LiveFace) => Math.atan2((v.centers[2].y - v.centers[0].y) * img.height, (v.centers[2].x - v.centers[0].x) * img.width);
+    const turned = (a: LiveFace, b: LiveFace) => {
+      const d = Math.abs(((angle(a) - angle(b)) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2));
+      return Math.min(d, Math.PI / 2 - d) > (12 * Math.PI) / 180;
+    };
+    // Far: moved by more than half a sticker, grown or shrunk, or turned in the picture (an F turn
+    // spins the front's stickers; a grid that spun with them would see no change at all).
     const far = (a: LiveFace, b: LiveFace) =>
       Math.hypot((a.centers[4].x - b.centers[4].x) * img.width, (a.centers[4].y - b.centers[4].y) * img.height) > 0.6 * pitch(b) ||
-      Math.abs(pitch(a) / pitch(b) - 1) > 0.3;
+      Math.abs(pitch(a) / pitch(b) - 1) > 0.3 ||
+      turned(a, b);
     // How many of a grid's cells hold a sticker-like outline in this frame.
     const support = (v: LiveFace) => {
       const r = 0.35 * pitch(v);

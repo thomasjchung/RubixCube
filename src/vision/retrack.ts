@@ -1,6 +1,6 @@
-// After the solve: track it again from what the camera saw (the solve log), this time with
-// the slower settings live tracking can't afford (a deeper search when lost, more hypotheses
-// kept), so a turn that was invisible at the time survives until a later reading settles it.
+// After the solve: track it again from what the camera saw (the solve log), this time with the
+// deeper search for unseen turns that live tracking can't afford on every frame. These are the
+// settings the benchmarks (tests/renderBench.test.ts, tests/benchmark.test.ts) measure.
 
 import type { TimedMove } from "../cube/analysis";
 import type { SolveLog } from "./solveTracking";
@@ -15,7 +15,7 @@ export interface Retracked {
 export function retrack(log: SolveLog): Retracked {
   const depth = MoveTracker.relocalizeDepth, hyps = MoveTracker.maxHyps;
   MoveTracker.relocalizeDepth = 4;
-  MoveTracker.maxHyps = 120;
+  MoveTracker.maxHyps = 40;
   try {
     const st = new SolveTracking(Uint8Array.from(log.start), log.means);
     for (const f of log.frames) st.frame(f.input, f.t);

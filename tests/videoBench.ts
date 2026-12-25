@@ -195,6 +195,8 @@ export interface Score {
   seen: number;
   frames: number;
   events: number;
+  /** each motion burst: when, and its likeliest layer */
+  eventList: { t0: number; t1: number; layer: string }[];
   tracked: string;
 }
 
@@ -205,8 +207,10 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
   MoveTracker.relocalizeDepth = Number(process.env.DEPTH ?? 4);
   if (process.env.STALE) SolveTracking.staleMs = Number(process.env.STALE);
   SolveTracking.duringChecks = process.env.DURING !== "0";
+  SolveTracking.voteMs = Number(process.env.VOTEMS ?? 66);
   const st = new SolveTracking(start, means);
   let events = 0;
+  const eventList: Score["eventList"] = [];
   const truthKeys: string[] = [heldKey(start)];
   {
     let s = start;
@@ -239,6 +243,7 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
     }
     for (const ev of st.events.splice(0)) {
       events++;
+      eventList.push({ t0: ev.t0 / 1000, t1: ev.t1 / 1000, layer: LAYERS[ev.p.indexOf(Math.max(...ev.p))] });
       if (log) {
         const top = LAYERS.map((b, l) => [b, ev.p[l]] as const).sort((a, b) => b[1] - a[1]).slice(0, 3);
         console.log(`  ${(ev.t0 / 1000).toFixed(2)}–${(ev.t1 / 1000).toFixed(2)}s  ${top.map(([b, p]) => `${b} ${(p * 100).toFixed(0)}%`).join(", ")}`);
@@ -270,6 +275,7 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
     seen: det.frames.filter((f) => f.front).length,
     frames: det.frames.length,
     events,
+    eventList,
     tracked: res.moves.map((m) => m.move).join(" "),
   };
 }

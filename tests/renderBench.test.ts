@@ -81,6 +81,7 @@ const RENDER = process.env.RENDER;
   it("scores each scenario", async () => {
     const { cv } = await whenReady(createRequire(import.meta.url)("@techstark/opencv-js"));
     const rows: (Score & { sc: string })[] = [];
+    const evStats = { named: 0, missed: 0, spurious: 0, turns: 0 };
     const seeds = Number(process.env.SEEDS ?? 2);
     for (const sc of SCENARIOS.filter((s) => RENDER === "1" || s.name === RENDER))
       for (let seed = Number(process.env.SEED0 ?? 1); seed <= seeds; seed++) {
@@ -191,8 +192,28 @@ const RENDER = process.env.RENDER;
         }
         const s = score(clip, det, means, !!process.env.EVENTS, (t) => { const f = frameAt(start, turns, t); return { state: f.state, moving: !!f.mv, mv: f.mv }; });
         rows.push({ ...s, sc: sc.name });
+        // The turn detector on its own: each real turn found and named? each burst a real turn?
+        {
+          let named = 0, missed = 0;
+          const used = new Set<number>();
+          const conf = new Map<string, number>();
+          for (const tu of turns) {
+            const over = s.eventList.map((e, k) => [e, k] as const).filter(([e]) => e.t1 >= tu.t0 - 0.03 && e.t0 <= tu.t1 + 0.08);
+            over.forEach(([, k]) => used.add(k));
+            if (!over.length) missed++;
+            else if (over.some(([e]) => e.layer === tu.mv[0])) named++;
+            else {
+              const key = `${tu.mv[0]}->${over.map(([e]) => e.layer).join("+")}`;
+              conf.set(key, (conf.get(key) ?? 0) + 1);
+            }
+          }
+          const spurious = s.eventList.length - used.size;
+          evStats.named += named; evStats.missed += missed; evStats.turns += turns.length; evStats.spurious += spurious;
+          console.log(`  turns: ${named}/${turns.length} named right, ${missed} missed, ${spurious} spurious bursts; wrong: ${[...conf].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k}×${n}`).join(" ")}`);
+        }
         console.log(`${sc.name} #${seed}: right through turn ${s.right} of ${s.turns}, ${(s.visited * 100).toFixed(0)}% of states visited${s.solved ? ", solved" : ""}; face found in ${s.seen}/${s.frames} frames; ${s.events} turns seen (${moves.length} actual)`);
       }
+    console.log(`TURN DETECTOR: ${evStats.named}/${evStats.turns} named right (${((evStats.named / evStats.turns) * 100).toFixed(0)}%), ${evStats.missed} missed, ${evStats.spurious} spurious`);
     const total = rows.reduce((a, r) => a + r.right, 0), all = rows.reduce((a, r) => a + r.turns, 0);
     const vis = rows.reduce((a, r) => a + r.visited, 0) / rows.length;
     console.log(`TOTAL: ${total}/${all} turns followed before the first slip (${((total / all) * 100).toFixed(0)}%); ${(vis * 100).toFixed(0)}% of states visited; ${rows.filter((r) => r.solved).length}/${rows.length} ended solved`);

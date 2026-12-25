@@ -52,6 +52,7 @@ const SIDE_FACE = [0, 1, 3, 4];
 const SIDE_MIN_SEEN = 7; // side faces are seen at an angle; only read well-seen ones
 const SIDE_MIN_SEEN_MOTION = 6;
 const VOTE_FRAMES = 3;
+const VOTE_MS = 66;
 /** per move a reading needs that no motion explains, when the motion detector was watching */
 const FREE_PENALTY = 0.6;
 /** stickers that must change for a reading to need confirming, and the frames that confirm it */
@@ -69,6 +70,8 @@ const CENTER_FRAMES = 4;
 export class SolveTracking {
   /** after this long without a reading, take a looser one (Infinity: never) */
   static staleMs = STALE_MS;
+  /** how long a reading must hold still, ms */
+  static voteMs = VOTE_MS;
   /** check the stickers a turn isn't moving on every frame of it */
   static duringChecks = true;
   readonly tracker: MoveTracker;
@@ -76,6 +79,7 @@ export class SolveTracking {
   /** every motion burst seen, for the solve log */
   readonly events: TurnEvent[] = [];
   private history: Record<number, number[]>[] = [];
+  private historyT: number[] = [];
   /** readings of the frames of the running burst, by time */
   private prevGrid: { x: number; y: number; pitch: number } | null = null;
   private prevFront = -1;
@@ -179,15 +183,23 @@ export class SolveTracking {
     if (input.front) this.watched++;
     if (!input.front) {
       this.history = [];
+      this.historyT = [];
       return result;
     }
     this.history.push(view);
-    if (this.history.length > VOTE_FRAMES) this.history.shift();
+    this.historyT.push(t);
+    // Vote over the last VOTE_MS (at least VOTE_FRAMES frames): a layer turned slowly looks still
+    // between the moments its stickers flip, so stillness has to last a while to count.
+    while (this.history.length > VOTE_FRAMES && t - this.historyT[1] >= SolveTracking.voteMs) {
+      this.history.shift();
+      this.historyT.shift();
+    }
 
     // Read the cube whenever it's still, voting each sticker over the last few frames so a single
     // flickering sticker doesn't block (or corrupt) the reading, and only once the face grid has
     // stayed put for a few frames (mid-rotation, the grid hops between faces and reads a mix).
-    const still = !result.motion.moving && !this.motion.active && this.history.length >= VOTE_FRAMES && this.settled >= SETTLE_FRAMES;
+    const span = this.historyT.length ? t - this.historyT[0] : 0;
+    const still = !result.motion.moving && !this.motion.active && this.history.length >= VOTE_FRAMES && span >= SolveTracking.voteMs - 20 && this.settled >= SETTLE_FRAMES;
     // Fast solving is never still for long: when no reading has come for a while, take what two
     // frames agree on, leaving out the layer turning right now.
     const stale = t - this.lastRead > SolveTracking.staleMs && this.history.length >= 2 && this.settled >= 1;
