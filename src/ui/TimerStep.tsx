@@ -335,6 +335,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
               sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen, uniform: sd.uniform })),
               hands,
               aspect: t.aspect,
+              shift: det?.shift,
             };
             track(input, now - t.startAt);
           }
@@ -468,5 +469,12 @@ function roundInput(i: FrameInput): FrameInput {
     centers: f.centers.map(pt),
     colors: f.colors.map((c) => c.map(Math.round) as RGB),
   });
-  return { front: i.front && face(i.front), sides: i.sides.map(face), hands: i.hands.map((h) => h.map(pt)), aspect: i.aspect };
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  return {
+    front: i.front && face(i.front),
+    sides: i.sides.map(face),
+    hands: i.hands.map((h) => h.map(pt)),
+    aspect: i.aspect,
+    shift: i.shift && { dx: r2(i.shift.dx), dy: r2(i.shift.dy), rot: r2(i.shift.rot) },
+  };
 }

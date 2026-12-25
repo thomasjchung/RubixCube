@@ -73,6 +73,7 @@ export async function detect(clip: Clip): Promise<{ det: Detected; frameDir: str
       sides: (v?.sides ?? []).map((s) => ({ side: s.side, centers: s.centers, colors: s.colors, seen: s.seen, uniform: s.uniform })),
       hands: [],
       aspect,
+      shift: v?.shift,
     });
   }
   const det = { fps: clip.fps, aspect, frames };

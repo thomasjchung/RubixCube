@@ -159,6 +159,7 @@ const RENDER = process.env.RENDER;
               return { x: fg.x + (u * fg.ry * Math.sin(fg.rot) * H) / W, y: fg.y + u * fg.ry * Math.cos(fg.rot) };
             })),
             aspect: W / H,
+            shift: v?.shift,
           });
         }
         if (!cached) writeFileSync(cache, JSON.stringify(frames));

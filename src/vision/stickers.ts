@@ -690,6 +690,14 @@ export class LiveFaceDetector {
       const r = 0.35 * pitch(v);
       return v.centers.filter((c) => stickers.some((st) => Math.hypot(st.c.x - c.x * img.width, st.c.y - c.y * img.height) < r)).length;
     };
+    const shift = held
+      ? (() => {
+          const p = pitch(held);
+          let rot = angle(found) - angle(held);
+          rot = ((rot + Math.PI / 4) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2) - Math.PI / 4;
+          return { dx: ((found.centers[4].x - held.centers[4].x) * img.width) / p, dy: ((found.centers[4].y - held.centers[4].y) * img.height) / p, rot };
+        })()
+      : undefined;
     if (held && far(found, held) && this.heldAge < HOLD_FRAMES) {
       // The face is still where it was (a fit that slid a row over, around a finger, is no move).
       const stays = support(held) >= support(found);
@@ -703,6 +711,7 @@ export class LiveFaceDetector {
           colors: sampleAt(img, px(held), held.radius),
           uniform: sampleUniformity(img, px(held), held.radius),
           sides: held.sides.map((sd) => ({ ...sd, colors: sampleAt(img, px(sd), sd.radius), uniform: sampleUniformity(img, px(sd), sd.radius) })),
+          shift,
         };
       }
     }
@@ -710,7 +719,7 @@ export class LiveFaceDetector {
     this.heldAge = 0;
     this.switching = 0;
     this.candidate = null;
-    return found;
+    return { ...found, shift };
   }
 
   private remembered(img: Img): LiveFace | null {
@@ -724,4 +733,10 @@ export class LiveFaceDetector {
 export interface LiveView extends LiveFace {
   /** faces around the front: side 0 top, 1 right, 2 bottom, 3 left; read in standard sticker order */
   sides: (LiveFace & { side: number })[];
+  /**
+   * Where this frame's best fit is relative to the grid held before it: in sticker pitches across
+   * and down the picture, and turned (radians, clockwise in the picture). While the cube is rotated
+   * the fit slides off sideways (y), up or down (x), or spins (z).
+   */
+  shift?: { dx: number; dy: number; rot: number };
 }

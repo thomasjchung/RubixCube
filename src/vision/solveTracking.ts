@@ -28,6 +28,8 @@ export interface FrameInput {
   hands: Pt[][];
   /** frame width / height */
   aspect: number;
+  /** how the face detector's best fit moved against the grid it held (see LiveView.shift) */
+  shift?: { dx: number; dy: number; rot: number };
 }
 
 export interface FrameResult {
@@ -90,6 +92,8 @@ export class SolveTracking {
   private rotatedAt = -1;
   private stableCenter = -1;
   private centerRun = { c: -1, n: 0, t: 0 };
+  /** recent large moves of the face detector's fit, for telling rotations apart */
+  private shifts: { t: number; dx: number; dy: number; rot: number }[] = [];
   private pending: { front: number[]; n: number } | null = null;
   private burstViews = new Map<number, Record<number, number[]>>();
   private frames = 0;
@@ -151,6 +155,10 @@ export class SolveTracking {
       }
       this.prevGrid = { x: c[4].x, y: c[4].y, pitch };
       this.prevFront = result.front?.[4] ?? -1;
+    }
+    if (input.shift && (Math.hypot(input.shift.dx, input.shift.dy) > 0.4 || Math.abs(input.shift.rot) > 0.15)) {
+      this.shifts.push({ t, ...input.shift });
+      while (this.shifts.length && this.shifts[0].t < t - 2000) this.shifts.shift();
     }
     this.last = result.motion = this.motion.push(t, sample);
     if (result.motion.moving) this.burstViews.set(t, view);
@@ -254,7 +262,26 @@ export class SolveTracking {
       const rot = LAYERS.map((b) => "xyz".includes(b));
       const z = ev.p.reduce((a, p, l) => a + (rot[l] ? p : 0), 0) || 1;
       const nRot = rot.filter(Boolean).length;
-      ev = { ...ev, p: ev.p.map((p, l) => (rot[l] ? (0.6 * (p / z + 1 / nRot)) / 2 : 0.1 * p)), pNone: 0.3 };
+      // Which way the face grid slid while it happened tells the axis: sideways is y, up or down
+      // is x, spinning in place is z.
+      const near = this.shifts.filter((sh) => sh.t >= ev.t0 - 100 && sh.t <= ev.t1 + ROTATION_WINDOW_MS);
+      const axisW: Record<string, number> = { x: 0.3, y: 0.3, z: 0.3 };
+      for (const sh of near) {
+        const d = Math.hypot(sh.dx, sh.dy);
+        // spinning in place is z; a fit that slid away (often onto a face seen at an angle) says
+        // nothing about spin
+        if (d < 0.5) axisW.z += Math.abs(sh.rot) * 3;
+        else {
+          axisW.y += Math.abs(sh.dx);
+          axisW.x += Math.abs(sh.dy);
+        }
+      }
+      const wSum = axisW.x + axisW.y + axisW.z;
+      ev = {
+        ...ev,
+        p: ev.p.map((p, l) => (rot[l] ? 0.6 * (near.length ? axisW[LAYERS[l]] / wSum : (p / z + 1 / nRot) / 2) : 0.1 * p)),
+        pNone: 0.3,
+      };
     }
     this.events.push(ev);
     this.tracker.motion(ev);
