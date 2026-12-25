@@ -4,6 +4,7 @@ import { applyMoves, parseAlg, solved, State } from "../cube/model";
 import { randomScramble, scrambleSetup } from "../cube/scramble";
 import type { Lab } from "../vision/colors";
 import { formatTime } from "./format";
+import type { Drill } from "../cube/drills";
 import { ReviewStep } from "./ReviewStep";
 import { ScanStep } from "./ScanStep";
 import { ScrambleStep } from "./ScrambleStep";
@@ -52,6 +53,8 @@ export function App() {
   const [means, setMeans] = useState<Lab[] | null>(null);
   const [result, setResult] = useState<SolveResult | null>(initial?.result ?? null);
   const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
+  /** a test drill instead of a solve: known moves from a solved cube */
+  const [drill, setDrill] = useState<Drill | null>(null);
 
   useEffect(() => {
     try {
@@ -67,6 +70,7 @@ export function App() {
   }, [needsCamera, cam.start]);
 
   const next = () => {
+    setDrill(null);
     setScramble(randomScramble());
     setStart(null);
     setResult(null);
@@ -113,6 +117,12 @@ export function App() {
               setStart({ state: expected, setup: scrambleSetup(scramble) });
               setPhase("timer");
             }}
+            onDrill={(d) => {
+              setDrill(d);
+              setScramble([]);
+              setStart({ state: applyMoves(solved(), scrambleSetup([])), setup: scrambleSetup([]) });
+              setPhase(means ? "timer" : "scan");
+            }}
           />
         )}
 
@@ -123,7 +133,7 @@ export function App() {
             onBack={() => setPhase("scramble")}
             onConfirm={(state, m, matches) => {
               setMeans(m);
-              setStart({ state, setup: matches ? scrambleSetup(scramble) : generatorFor(state) });
+              setStart({ state, setup: matches || drill ? scrambleSetup(scramble) : generatorFor(state) });
               setPhase("timer");
             }}
           />
@@ -134,16 +144,17 @@ export function App() {
             stream={cam.stream}
             start={start.state}
             means={means}
+            drill={drill}
             onDone={(r) => {
               setResult(r);
-              setHistory((h) => [...h, { ms: r.ms, moves: r.moves.length, at: Date.now() }]);
+              if (!drill) setHistory((h) => [...h, { ms: r.ms, moves: r.moves.length, at: Date.now() }]);
               setPhase("review");
             }}
           />
         )}
 
         {phase === "review" && start && result && (
-          <ReviewStep start={start.state} setup={start.setup} result={result} onNext={next} />
+          <ReviewStep start={start.state} setup={start.setup} result={result} drill={drill} onNext={next} />
         )}
       </main>
 

@@ -115,3 +115,6 @@ article.stage header { display: flex; justify-content: space-between; align-item
 .replay-moves .mv.cur { background: var(--accent); border-color: var(--accent); color: #fff; }
 label.check { display: flex; gap: 6px; align-items: baseline; margin: 8px 0; }
 label.check input { width: auto; }
+.drills { margin-top: 18px; }
+.drill-note { background: #1d1838; border: 1px solid var(--accent); border-radius: 10px; padding: 10px 14px; }
+.drill-score { background: #11161f; border: 1px solid var(--accent); border-radius: 10px; padding: 4px 16px 8px; margin-bottom: 12px; }

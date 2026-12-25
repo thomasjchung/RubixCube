@@ -102,9 +102,9 @@ const HOLDS = ORIENTATIONS.map((rot) => ({ rot, src: applyMoves(Uint8Array.from(
  * Depth-first search over up to `depth` face turns from each of `hyps`, comparing the reading
  * under every hold. Returns the best explanations that beat `bound` (mismatch).
  */
-function relocalize(hyps: Hyp[], pos: number[], col: number[], wt: number[], depth: number, bound: number) {
+function relocalize(hyps: Hyp[], pos: number[], col: number[], wt: number[], depth: number, bound: number, holds = HOLDS) {
   const out: { hyp: Hyp; seq: string[]; mis: number }[] = [];
-  const idx = HOLDS.map((h) => pos.map((p) => h.src[p]));
+  const idx = holds.map((h) => pos.map((p) => h.src[p]));
   const levels = Array.from({ length: depth + 1 }, () => new Uint8Array(54));
   const path: string[] = [];
   let worst = bound - 0.01;
@@ -116,7 +116,7 @@ function relocalize(hyps: Hyp[], pos: number[], col: number[], wt: number[], dep
         let m = 0;
         for (let n = 0; n < ix.length && m <= worst; n++) if (s[ix[n]] !== col[n]) m += wt[n];
         if (m > worst) continue;
-        out.push({ hyp, seq: [...path, ...HOLDS[o].rot], mis: m });
+        out.push({ hyp, seq: [...path, ...holds[o].rot], mis: m });
         if (out.length > keep * 4) {
           out.sort((a, b) => a.mis + a.seq.length - (b.mis + b.seq.length));
           out.length = keep;
@@ -165,13 +165,33 @@ export class MoveTracker {
   private anchor: Hyp[] | null = null;
   private log: ({ ev: TurnEvent } | { view: View; weight: number })[] = [];
 
-  constructor(start: State) {
-    // The solver can pick the cube up in any orientation.
+  /** the cube is never turned over: no x or z rotations (see constructor) */
+  private upright: boolean;
+  private seqs = SEQS;
+  private shortSeqs = SHORT_SEQS;
+  private cheap = CHEAP_MOVES;
+  private holds = HOLDS;
+
+  /**
+   * `up`: the color the solver keeps on top the whole solve (yellow, for white-on-the-bottom
+   * CFOP). The cube then only ever turns about the vertical: y rotations, never x or z, which
+   * rules out a whole class of wrong guesses (a top face read as the front looks like a flip).
+   */
+  constructor(start: State, opts: { up?: number } = {}) {
+    this.upright = opts.up !== undefined;
+    if (this.upright) {
+      const ok = (m: string) => !"xz".includes(m[0]);
+      this.seqs = SEQS.filter((q) => q.moves.every(ok));
+      this.shortSeqs = SHORT_SEQS.filter((q) => q.moves.every(ok));
+      this.cheap = CHEAP_MOVES.filter(ok);
+      this.holds = HOLDS.filter((h) => h.rot.every((m) => m[0] === "y"));
+    }
+    // The solver can pick the cube up in any orientation (with `up` on top, if given).
     this.hyps = ORIENTATIONS.map((rot) => ({
       state: applyMoves(start, rot),
       moves: rot.map((move) => ({ move, t: 0 })),
       cost: rot.length * 0.01,
-    }));
+    })).filter((h) => opts.up === undefined || h.state[4] === opts.up);
   }
 
   /**
@@ -194,6 +214,7 @@ export class MoveTracker {
     const axis = moveAxis(ranked[0][0][0]);
     const picks = ranked.filter(([b, p], i) => (i < 5 && p >= 0.005) || moveAxis(b[0]) === axis).map(([b, p]) => [b, Math.max(p, 0.004)] as const);
     for (const [b, p] of picks) {
+      if (this.upright && "xz".includes(b)) continue;
       const c = -GUIDED_WEIGHT * Math.log(p);
       const amounts = (x: string) => [x, x + "'", x + "2"];
       if (b.length === 2)
@@ -294,7 +315,7 @@ export class MoveTracker {
     // Keep everything within a margin of the best explanation found so far.
     let floor = Infinity;
     hyps.forEach((h, hi) => {
-      for (const sq of hi < deep ? SEQS : SHORT_SEQS) {
+      for (const sq of hi < deep ? this.seqs : this.shortSeqs) {
         const base = h.cost + sq.cost + freePenalty * sq.moves.length;
         if (base > floor + 14) continue;
         const mis = mismatch(h.state, sq.src);
@@ -311,12 +332,12 @@ export class MoveTracker {
     // If nothing within two moves explains the reading well, try three (face turns and rotations only).
     if (cands[0].mis > MISMATCH_COST) {
       for (const h of hyps.slice(0, cands[0].mis > 3 * MISMATCH_COST ? 10 : 5))
-        for (const a of CHEAP_MOVES) {
+        for (const a of this.cheap) {
           const s1 = applyMove(h.state, a);
-          for (const b of CHEAP_MOVES) {
+          for (const b of this.cheap) {
             if (a[0] === b[0]) continue;
             const s2 = applyMove(s1, b);
-            for (const c of CHEAP_MOVES) {
+            for (const c of this.cheap) {
               if (b[0] === c[0]) continue;
               const mis = mismatch(s2, MOVE_PERMS.get(c)!.src);
               const cost = h.cost + MOVE_COST(a) + MOVE_COST(b) + MOVE_COST(c) + 3 * freePenalty + Math.min(mis, cap);
@@ -330,7 +351,7 @@ export class MoveTracker {
     // Still nothing fits: several turns went by unseen (a fast run of turns, the cube hidden
     // while being picked up). Search deeper from the best few guesses, allowing any change of hold.
     if (cands[0].mis > 2 * MISMATCH_COST && MoveTracker.relocalizeDepth > 3) {
-      const found = relocalize(hyps.slice(0, 3), pos, col, wt, MoveTracker.relocalizeDepth, cands[0].mis);
+      const found = relocalize(hyps.slice(0, 3), pos, col, wt, MoveTracker.relocalizeDepth, cands[0].mis, this.holds);
       for (const f of found) cands.push({ hyp: f.hyp, seq: f.seq, cost: f.hyp.cost + f.seq.length * (1 + freePenalty) + Math.min(f.mis, cap), mis: f.mis });
       cands.sort((p, q) => p.cost - q.cost);
     }

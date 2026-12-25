@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { HandLandmarker } from "@mediapipe/tasks-vision";
 import type { TimedMove } from "../cube/analysis";
-import { COLOR_HEX, mirrorY2, normalizeMove, simplify, State } from "../cube/model";
+import type { Drill } from "../cube/drills";
+import { COLOR_HEX, COLOR_NAMES, mirrorY2, normalizeMove, simplify, State } from "../cube/model";
 import { classifyLive, DEFAULT_MEANS, grabFrame, Lab, RGB, sampleGrid } from "../vision/colors";
 import { FaceTracker } from "../vision/cubeFinder";
 import { HandTimer, STOP_R, TimerMode, TimerPhase } from "../vision/handTimer";
@@ -31,6 +32,17 @@ export interface SolveResult {
 const MODE_KEY = "cfop-coach-timer-mode";
 const FACING_KEY = "cfop-coach-camera-facing";
 
+const UPRIGHT_KEY = "cfop-coach-keeps-bottom";
+
+/** Whether the solver keeps the same color on the bottom all solve (never x or z rotations). */
+function keepsBottom(): boolean {
+  try {
+    return localStorage.getItem(UPRIGHT_KEY) !== "no";
+  } catch {
+    return true;
+  }
+}
+
 /** Whether the camera looks at you across the cube (a webcam in front of you), not over your shoulder. */
 function cameraFacesYou(): boolean {
   try {
@@ -55,6 +67,8 @@ interface Props {
   stream: MediaStream;
   start: State;
   means: Lab[] | null;
+  /** a test drill: these known moves instead of a solve */
+  drill?: Drill | null;
   onDone: (r: SolveResult) => void;
 }
 
@@ -72,7 +86,7 @@ function loadMode(): TimerMode {
   }
 }
 
-export function TimerStep({ stream, start, means, onDone }: Props) {
+export function TimerStep({ stream, start, means, drill, onDone }: Props) {
   const [phase, setPhase] = useState<TimerPhase>("idle");
   const [mode, setMode] = useState<TimerMode>(loadMode);
   const [pads, setPads] = useState<Pad[]>(loadPads);
@@ -82,6 +96,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const [motion, setMotion] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
   const [facing, setFacing] = useState(cameraFacesYou);
+  const [upright, setUpright] = useState(keepsBottom);
   const [smart, setSmart] = useState<SmartPuzzle | null>(null);
   const timeEl = useRef<HTMLDivElement>(null);
 
@@ -128,8 +143,12 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const begin = () => {
     const st = m.current;
     const cal = means ?? DEFAULT_MEANS;
-    st.tracking = source === "camera" ? new SolveTracking(start, cal) : null;
-    st.log = source === "camera" ? { version: 1, start: Array.from(start), means: cal, frames: [] } : null;
+    // Keeping the cross color on the bottom all solve: whatever is on top now stays on top.
+    const up = upright ? start[4] : undefined;
+    st.tracking = source === "camera" ? new SolveTracking(start, cal, { up }) : null;
+    st.log = source === "camera"
+      ? { version: 1, start: Array.from(start), means: cal, frames: [], up, expected: drill?.moves, drill: drill?.name }
+      : null;
     st.smartMoves = [];
     setLive([]);
     setMotion("");
@@ -376,6 +395,12 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   return (
     <section className="panel">
       <p className="eyebrow">Step 3 · Solve</p>
+      {drill && (
+        <p className="drill-note">
+          <b>Test drill: {drill.name}.</b> From solved (white on the bottom, green in front), do:{" "}
+          <span className="mono">{drill.moves.join(" ")}</span>. {drill.tip}
+        </p>
+      )}
       <div className={`timer ${phase}`}>
         <div ref={timeEl} className="time mono">0.00</div>
         <div className="status">{analyzing ? "Analyzing your solve…" : statusText}</div>
@@ -418,6 +443,24 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
               Off — I'll type it
             </button>
           </div>
+          {source === "camera" && (
+            <label className="muted small check">
+              <input
+                type="checkbox"
+                checked={upright}
+                disabled={locked}
+                onChange={(e) => {
+                  setUpright(e.target.checked);
+                  try {
+                    localStorage.setItem(UPRIGHT_KEY, e.target.checked ? "yes" : "no");
+                  } catch {
+                    /* storage unavailable */
+                  }
+                }}
+              />{" "}
+              I keep {COLOR_NAMES[start[31]]} on the bottom the whole solve (only y rotations)
+            </label>
+          )}
           {source === "camera" && (
             <label className="muted small check">
               <input

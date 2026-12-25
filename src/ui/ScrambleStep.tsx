@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CENTER, COLOR_NAMES, parseAlg, State } from "../cube/model";
+import { DRILLS, type Drill } from "../cube/drills";
 import { CubeNet } from "./CubeNet";
 import { alg } from "./format";
 
@@ -11,9 +12,10 @@ interface Props {
   onChange: (moves: string[]) => void;
   onScan: () => void;
   onSkip: () => void;
+  onDrill: (d: Drill) => void;
 }
 
-export function ScrambleStep({ scramble, target, onNew, onChange, onScan, onSkip }: Props) {
+export function ScrambleStep({ scramble, target, onNew, onChange, onScan, onSkip, onDrill }: Props) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -57,6 +59,18 @@ export function ScrambleStep({ scramble, target, onNew, onChange, onScan, onSkip
       <p className="center">
         <button className="link" onClick={onSkip}>Skip the scan (trust the scramble)</button>
       </p>
+      <details className="drills">
+        <summary>Test drills: check the camera tracking with moves it knows in advance</summary>
+        <p className="muted small">
+          Start from a solved cube (white on the bottom, green in front), do the drill's moves, then stop the timer.
+          The review shows how many it tracked and saves the recording and tracking data to your Downloads.
+        </p>
+        <div className="row wrap">
+          {DRILLS.map((d) => (
+            <button key={d.name} className="ghost" onClick={() => onDrill(d)}>{d.name}</button>
+          ))}
+        </div>
+      </details>
     </section>
   );
 }

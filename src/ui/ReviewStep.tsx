@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { analyzeSolve, LEVEL_NAMES, SolveReview, StageReview, TimedMove } from "../cube/analysis";
-import { COLOR_NAMES, parseAlg, simplify, State } from "../cube/model";
+import type { Drill } from "../cube/drills";
+import { applyMoves, COLOR_NAMES, parseAlg, rotationTo, simplify, State, stateKey } from "../cube/model";
 import { alg, formatTime } from "./format";
 import type { SolveResult } from "./TimerStep";
 import { SolveReplay } from "./SolveReplay";
@@ -10,10 +11,11 @@ interface Props {
   start: State;
   setup: string[];
   result: SolveResult;
+  drill?: Drill | null;
   onNext: () => void;
 }
 
-export function ReviewStep({ start, setup, result, onNext }: Props) {
+export function ReviewStep({ start, setup, result, drill, onNext }: Props) {
   const [moves, setMoves] = useState<TimedMove[]>(result.moves);
   const [text, setText] = useState(alg(simplify(result.moves.map((m) => m.move))));
   const [err, setErr] = useState<string | null>(null);
@@ -31,12 +33,21 @@ export function ReviewStep({ start, setup, result, onNext }: Props) {
     }
   };
 
+  // A test drill: save what the camera saw for tuning, once.
+  useEffect(() => {
+    if (!drill) return;
+    const name = drill.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    if (result.log) download(new Blob([JSON.stringify(result.log)], { type: "application/json" }), `drill-${name}-${stamp()}.json`);
+    if (result.video) setTimeout(() => download(result.video!, `drill-${name}-${stamp()}.${result.video!.type.includes("mp4") ? "mp4" : "webm"}`), 800);
+  }, [drill, result]);
+
   const tps = review.totalMoves / (result.ms / 1000);
   const tracked = moves.length > 0;
 
   return (
     <section className="panel">
       <p className="eyebrow">Step 4 · Review</p>
+      {drill && <DrillScore drill={drill} start={start} moves={moves} />}
       <div className="summary">
         <Stat label="Time" value={formatTime(result.ms)} />
         <Stat label="Moves" value={tracked ? String(review.totalMoves) : "—"} />
@@ -189,4 +200,38 @@ function download(blob: Blob, name: string) {
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/** How a test drill went: the drill's moves, the tracked ones, and how far they agree. */
+function DrillScore({ drill, start, moves }: { drill: Drill; start: State; moves: TimedMove[] }) {
+  // Compared as cube states up to how the cube is held, so rotations needn't match.
+  const held = (s: State) => stateKey(applyMoves(s, rotationTo(s, start[4], start[22])));
+  const turns = drill.moves.filter((m) => !"xyz".includes(m[0]));
+  const truth: string[] = [];
+  let s = start;
+  for (const m of drill.moves) {
+    s = applyMoves(s, [m]);
+    if (!"xyz".includes(m[0])) truth.push(held(s));
+  }
+  let k = start, right = 0;
+  const visited = new Set<string>();
+  for (const m of moves) {
+    k = applyMoves(k, [m.move]);
+    const key = held(k);
+    visited.add(key);
+    // the furthest point of the drill the tracked moves reached, in order
+    const at = truth.indexOf(key, right);
+    if (at >= right && at <= right + 1) right = at + 1;
+  }
+  const hit = truth.filter((key) => visited.has(key)).length;
+  return (
+    <div className="drill-score">
+      <h3>Test drill: {drill.name}</h3>
+      <p>
+        <b>{right} of {turns.length}</b> turns followed in order before the first miss; {hit} of {turns.length} of the
+        drill's positions were reached at some point. The recording and tracking data are in your Downloads.
+      </p>
+      <p className="muted small">Drill: <span className="mono">{drill.moves.join(" ")}</span></p>
+    </div>
+  );
 }

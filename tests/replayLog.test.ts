@@ -7,13 +7,16 @@ import { describe, it } from "vitest";
 import { applyMoves, isSolved, parseAlg, stateKey } from "../src/cube/model";
 import { LAYERS } from "../src/vision/motion";
 import { SolveLog, SolveTracking } from "../src/vision/solveTracking";
+import { MoveTracker } from "../src/vision/tracker";
 
 const LOG = process.env.LOG;
 (LOG ? describe : describe.skip)(`replay ${LOG}`, () => {
   it("tracks", () => {
     const log: SolveLog = JSON.parse(readFileSync(LOG!, "utf8"));
     const start = Uint8Array.from(log.start);
-    const st = new SolveTracking(start, log.means);
+    MoveTracker.relocalizeDepth = Number(process.env.DEPTH ?? 4);
+    const up = process.env.UP ? Number(process.env.UP) : log.up;
+    const st = new SolveTracking(start, log.means, { up });
     for (const { t, input } of log.frames) {
       st.frame(input, t);
       for (const ev of st.events.splice(0)) {

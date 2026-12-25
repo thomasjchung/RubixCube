@@ -17,7 +17,7 @@ export function retrack(log: SolveLog): Retracked {
   MoveTracker.relocalizeDepth = 4;
   MoveTracker.maxHyps = 40;
   try {
-    const st = new SolveTracking(Uint8Array.from(log.start), log.means);
+    const st = new SolveTracking(Uint8Array.from(log.start), log.means, { up: log.up });
     for (const f of log.frames) st.frame(f.input, f.t);
     return st.finish(log.ms ?? log.frames[log.frames.length - 1]?.t ?? 0);
   } finally {

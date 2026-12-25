@@ -45,6 +45,11 @@ export interface SolveLog {
   start: number[];
   means: Lab[];
   frames: { t: number; input: FrameInput }[];
+  /** the color kept on top all solve, if the solver never turns the cube over */
+  up?: number;
+  /** for a test drill: its name and the moves really done (as the solver names them) */
+  drill?: string;
+  expected?: string[];
   /** what the live tracker produced */
   moves?: { move: string; t?: number; t0?: number }[];
   ms?: number;
@@ -100,17 +105,38 @@ export class SolveTracking {
   private watched = 0;
   last: FrameMotion = { moving: false, changed: 0 };
 
-  constructor(start: State, private means: Lab[]) {
-    this.tracker = new MoveTracker(start);
+  /**
+   * `up`: the color kept on top the whole solve, when the solver never turns the cube over (white
+   * on the bottom: yellow). A face read with that center is the top face, wherever the detector
+   * found it, and the tracker only considers y rotations.
+   */
+  constructor(start: State, private means: Lab[], private opts: { up?: number } = {}) {
+    this.tracker = new MoveTracker(start, opts);
   }
 
-  frame(input: FrameInput, t: number): FrameResult {
+  /** A camera a little above the cube sees the top face too; if that's what the detector called the front, put it on top. */
+  private upright(input: FrameInput): FrameInput {
+    const up = this.opts.up;
+    if (up === undefined || !input.front || classifyLive(input.front.colors[4], this.means) !== up) return input;
+    const below = input.sides.find((s) => s.side === 2);
+    const top = { side: 0, ...input.front };
+    return {
+      ...input,
+      front: below ? { centers: below.centers, colors: below.colors, seen: below.seen, uniform: below.uniform } : null,
+      sides: [top],
+      shift: undefined,
+    };
+  }
+
+  frame(raw: FrameInput, t: number): FrameResult {
+    const input = this.upright(raw);
     const view: Record<number, number[]> = {};
     const sample: Sample = new Array(54).fill(null);
     const result: FrameResult = { front: null, sides: [], motion: this.last };
-    const faces: [number, FaceSample, number][] = input.front
-      ? [[2, input.front, -1], ...input.sides.map((s) => [SIDE_FACE[s.side], s, s.side] as [number, FaceSample, number])]
-      : [];
+    const faces: [number, FaceSample, number][] = [
+      ...(input.front ? [[2, input.front, -1] as [number, FaceSample, number]] : []),
+      ...input.sides.map((s) => [SIDE_FACE[s.side], s, s.side] as [number, FaceSample, number]),
+    ];
     for (const [f, fs, side] of faces) {
       const covered = coveredByHands(fs.centers, input.hands, input.aspect);
       // Under a finger, trust only a color that isn't skin-like (the finger may just be beside it).
