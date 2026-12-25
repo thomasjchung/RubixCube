@@ -47,6 +47,8 @@ export interface SolveLog {
   frames: { t: number; input: FrameInput }[];
   /** the color kept on top all solve, if the solver never turns the cube over */
   up?: number;
+  /** whether the camera faced the solver (turns are named from the camera's side, mirrored) */
+  facing?: boolean;
   /** for a test drill: its name and the moves really done (as the solver names them) */
   drill?: string;
   expected?: string[];
@@ -71,6 +73,8 @@ const STALE_MS = Infinity;
 const DURING_WEIGHT = 0.15;
 /** a sticker less uniform than this is caught mid-turn (or under glare): not read */
 const MIN_UNIFORM = 0.55;
+/** known stickers a reading needs on its main face */
+const MIN_KNOWN = 5;
 const ROTATION_WINDOW_MS = 250;
 const CENTER_FRAMES = 4;
 
@@ -79,6 +83,8 @@ export class SolveTracking {
   static staleMs = STALE_MS;
   /** how long a reading must hold still, ms */
   static voteMs = VOTE_MS;
+  static minKnown = MIN_KNOWN;
+  static minUniform = MIN_UNIFORM;
   /** check the stickers a turn isn't moving on every frame of it */
   static duringChecks = true;
   readonly tracker: MoveTracker;
@@ -92,6 +98,8 @@ export class SolveTracking {
   private prevFront = -1;
   private accepted: number[] | null = null;
   private settled = 0;
+  /** how many frames passed each condition for a reading (for tuning) */
+  readonly gates = { frames: 0, quiet: 0, settled: 0, still: 0, known: 0, read: 0 };
   private lastRead = 0;
   /** last time the facing center's color changed, and the center color that was steady before */
   private rotatedAt = -1;
@@ -110,7 +118,7 @@ export class SolveTracking {
    * on the bottom: yellow). A face read with that center is the top face, wherever the detector
    * found it, and the tracker only considers y rotations.
    */
-  constructor(start: State, private means: Lab[], private opts: { up?: number } = {}) {
+  constructor(start: State, private means: Lab[], private opts: { up?: number; mirror?: boolean } = {}) {
     this.tracker = new MoveTracker(start, opts);
   }
 
@@ -129,6 +137,9 @@ export class SolveTracking {
   }
 
   frame(raw: FrameInput, t: number): FrameResult {
+    // A face from the color-only fallback finder (no outlines, so no uniformity measured) is often
+    // a patch of wall or skin that happens to look like stickers: not used for tracking.
+    if (raw.front && !raw.front.uniform) raw = { ...raw, front: null, sides: [] };
     const input = this.upright(raw);
     const view: Record<number, number[]> = {};
     const sample: Sample = new Array(54).fill(null);
@@ -141,7 +152,7 @@ export class SolveTracking {
       const covered = coveredByHands(fs.centers, input.hands, input.aspect);
       // Under a finger, trust only a color that isn't skin-like (the finger may just be beside it).
       const reading = fs.colors.map((rgb, k) =>
-        (covered[k] && skinLike(rgb)) || (fs.uniform && fs.uniform[k] < MIN_UNIFORM) ? -1 : classifyLive(rgb, this.means),
+        (covered[k] && skinLike(rgb)) || (fs.uniform && fs.uniform[k] < SolveTracking.minUniform) ? -1 : classifyLive(rgb, this.means),
       );
       if (f === 2) result.front = reading;
       if (f === 2 || fs.seen >= SIDE_MIN_SEEN) {
@@ -215,7 +226,7 @@ export class SolveTracking {
     if (!this.motion.active) this.burstViews.clear();
     this.frames++;
     if (input.front) this.watched++;
-    if (!input.front) {
+    if (!input.front && !(this.opts.up !== undefined && view[0])) {
       this.history = [];
       this.historyT = [];
       return result;
@@ -237,16 +248,26 @@ export class SolveTracking {
     // Fast solving is never still for long: when no reading has come for a while, take what two
     // frames agree on, leaving out the layer turning right now.
     const stale = t - this.lastRead > SolveTracking.staleMs && this.history.length >= 2 && this.settled >= 1;
+    const g = this.gates;
+    g.frames++;
+    if (!result.motion.moving && !this.motion.active) g.quiet++;
+    if (this.settled >= SETTLE_FRAMES) g.settled++;
+    if (still) g.still++;
     if (still || stale) {
       let voted = vote(still ? this.history : this.history.slice(-2));
       if (!still && result.motion.moving && result.motion.layer) {
         const moving = movedBy(result.motion.layer);
         voted = Object.fromEntries(Object.entries(voted).map(([f, cs]) => [f, cs.map((c, k) => (moving[Number(f) * 9 + k] ? -1 : c))]));
       }
-      if (voted[2] && voted[2].filter((c) => c >= 0).length >= 6 && (stale || this.confirmed(voted[2]))) {
+      // The main face: the front, or (cube kept upright, camera above) the top face alone.
+      const main = voted[2] ?? (this.opts.up !== undefined ? voted[0] : undefined);
+      const enough = !!main && main.filter((c) => c >= 0).length >= SolveTracking.minKnown;
+      if (enough) g.known++;
+      if (main && enough && (stale || this.confirmed(main))) {
+        g.read++;
         this.tracker.observe(voted, t, FREE_PENALTY * (this.watched / Math.max(1, this.frames)));
         this.frames = this.watched = 0;
-        this.accepted = voted[2];
+        this.accepted = main;
         this.lastRead = t;
         this.pending = null;
       }

@@ -9,9 +9,18 @@
 // Centers never move relative to each other, so a visible center pins down how the cube is held:
 // a center that doesn't match costs much more than an ordinary sticker.
 
-import { applyMove, isSolved, moveAxis, MOVE_PERMS, ORIENTATIONS, State, stateKey, applyMoves, simplify } from "../cube/model";
+import { applyMove, isSolved, mirrorY2, moveAxis, MOVE_PERMS, ORIENTATIONS, State, stateKey, applyMoves, simplify } from "../cube/model";
 import type { TimedMove } from "../cube/analysis";
 import { LAYERS, type TurnEvent } from "./motion";
+import { PRIOR, PRIOR_VOCAB } from "../cube/movePrior";
+
+const PRIOR_INDEX = new Map(PRIOR_VOCAB.map((m, i) => [m, i]));
+// Relative to each context's likeliest next turn, so the prior only ever adds cost: it ranks
+// alternatives without making any turn cheaper to invent than it was.
+const PRIOR_REL = PRIOR.map((row) => {
+  const lo = Math.min(...row);
+  return row.map((c) => Math.min(4, c - lo));
+});
 
 const BASES = ["U", "R", "F", "D", "L", "B", "r", "l", "u", "d", "f", "b", "M", "E", "S", "x", "y", "z"];
 const MOVES = BASES.flatMap((b) => [b, b + "'", b + "2"]);
@@ -156,6 +165,8 @@ export class MoveTracker {
    * the front) survives as an alternative until a later reading shows which happened.
    */
   static maxHyps = MAX_HYPS;
+  /** known stickers a reading needs on its main face */
+  static minKnown = 5;
   /** most one reading can cost (see OUTLIER_CAP) */
   static outlierCap = OUTLIER_CAP;
 
@@ -164,6 +175,32 @@ export class MoveTracker {
   /** hypotheses after the last reading that fit well, and what happened since */
   private anchor: Hyp[] | null = null;
   private log: ({ ev: TurnEvent } | { view: View; weight: number })[] = [];
+
+  /** how likely a turn is after the one before, in CFOP solves (see movePrior.ts); 0 turns it off */
+  static priorWeight = 0;
+  /** turns are named from the camera's side, which is the solver's mirrored by a y2 when the camera faces them */
+  private mirror: boolean;
+
+  /** Prior cost of doing `moves` after hypothesis `h`'s history. */
+  private seqPrior(h: Hyp, moves: string[]): number {
+    const w = MoveTracker.priorWeight;
+    if (!w || !moves.length) return 0;
+    let last = h.moves.length ? h.moves[h.moves.length - 1] : null;
+    let prev = last && last.t ? this.priorIndex(last.move) : 0;
+    let c = 0;
+    for (const m of moves) {
+      const k = this.priorIndex(m);
+      if (k > 0 && prev >= 0) c += PRIOR_REL[prev][k - 1];
+      prev = k;
+    }
+    return w * c;
+  }
+
+  /** Index into PRIOR's rows (0 = start; -1 unknown). */
+  private priorIndex(m: string): number {
+    const k = PRIOR_INDEX.get(this.mirror ? mirrorY2(m) : m);
+    return k === undefined ? -1 : k + 1;
+  }
 
   /** the cube is never turned over: no x or z rotations (see constructor) */
   private upright: boolean;
@@ -177,7 +214,8 @@ export class MoveTracker {
    * CFOP). The cube then only ever turns about the vertical: y rotations, never x or z, which
    * rules out a whole class of wrong guesses (a top face read as the front looks like a flip).
    */
-  constructor(start: State, opts: { up?: number } = {}) {
+  constructor(start: State, opts: { up?: number; mirror?: boolean } = {}) {
+    this.mirror = !!opts.mirror;
     this.upright = opts.up !== undefined;
     if (this.upright) {
       const ok = (m: string) => !"xz".includes(m[0]);
@@ -227,7 +265,7 @@ export class MoveTracker {
         next.push({
           state: o.moves.length ? applyMoves(h.state, o.moves) : h.state,
           moves: o.moves.length ? [...h.moves, ...o.moves.map((move) => ({ move, t: ev.t1, t0: ev.t0 }))] : h.moves,
-          cost: h.cost + o.cost,
+          cost: h.cost + o.cost + this.seqPrior(h, o.moves),
         });
       }
     next.sort((a, b) => a.cost - b.cost);
@@ -273,7 +311,9 @@ export class MoveTracker {
   observe(view: View, t: number, freePenalty = 0): void {
     const faces = faceList(view);
     const front = faces.find(([f]) => f === 2)?.[1];
-    if (!front || front.filter((c) => c >= 0).length < 6) return;
+    // the front, or the top face alone (seen from above, cube kept upright)
+    const main = front ?? (this.upright ? faces.find(([f]) => f === 0)?.[1] : undefined);
+    if (!main || main.filter((c) => c >= 0).length < MoveTracker.minKnown) return;
     const key = JSON.stringify(faces);
     if (key === this.lastObs) return;
     this.lastObs = key;
@@ -316,7 +356,7 @@ export class MoveTracker {
     let floor = Infinity;
     hyps.forEach((h, hi) => {
       for (const sq of hi < deep ? this.seqs : this.shortSeqs) {
-        const base = h.cost + sq.cost + freePenalty * sq.moves.length;
+        const base = h.cost + sq.cost + freePenalty * sq.moves.length + this.seqPrior(h, sq.moves);
         if (base > floor + 14) continue;
         const mis = mismatch(h.state, sq.src);
         const cost = base + Math.min(mis, cap);

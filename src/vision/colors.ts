@@ -140,7 +140,16 @@ export function classifyLive(rgb: RGB, means: Lab[]): number {
   const d = means.map((m) => stickerDist(lab, m)).map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
   const [best, second] = d;
   if (best[0] > 30) return -1;
-  if (best[0] > second[0] * 0.7) return -1;
+  if (best[0] > second[0] * 0.7) {
+    // Two close colors (red and orange are often the same hue and differ mostly in lightness):
+    // decide along the line between their two calibrated colors, in full Lab.
+    const a = means[best[1]], b = means[second[1]];
+    const v = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (!len2) return -1;
+    const t = ((lab[0] - a[0]) * v[0] + (lab[1] - a[1]) * v[1] + (lab[2] - a[2]) * v[2]) / len2;
+    return t < 0.4 ? best[1] : t > 0.6 ? second[1] : -1;
+  }
   return best[1];
 }
 

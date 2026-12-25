@@ -145,9 +145,9 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
     const cal = means ?? DEFAULT_MEANS;
     // Keeping the cross color on the bottom all solve: whatever is on top now stays on top.
     const up = upright ? start[4] : undefined;
-    st.tracking = source === "camera" ? new SolveTracking(start, cal, { up }) : null;
+    st.tracking = source === "camera" ? new SolveTracking(start, cal, { up, mirror: facing }) : null;
     st.log = source === "camera"
-      ? { version: 1, start: Array.from(start), means: cal, frames: [], up, expected: drill?.moves, drill: drill?.name }
+      ? { version: 1, start: Array.from(start), means: cal, frames: [], up, facing, expected: drill?.moves, drill: drill?.name }
       : null;
     st.smartMoves = [];
     setLive([]);
@@ -348,7 +348,9 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
             if (sd.seen < 7) continue;
             sideFaces.push({ corners: sd.corners, centers: sd.centers, colors: classify(sd.colors).map((c) => (c >= 0 ? COLOR_HEX[c] : null)) });
           }
-          if (t.phase === "running" && st.tracking) {
+          // (only the shape detector's faces: the color-only fallback often lands on a wall or skin)
+          if (t.phase === "running" && st.tracking && !det) track({ front: null, sides: [], hands, aspect: t.aspect }, now - t.startAt);
+          else if (t.phase === "running" && st.tracking) {
             const input: FrameInput = {
               front: { centers: geo.centers, colors: rgbs, seen: det?.seen ?? 9, uniform: det?.uniform },
               sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen, uniform: sd.uniform })),

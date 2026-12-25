@@ -211,7 +211,9 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
   SolveTracking.voteMs = Number(process.env.VOTEMS ?? 66);
   if (process.env.PRIORS) setTurnPriors(JSON.parse(process.env.PRIORS));
   if (process.env.SEGCOST) MOTION.segmentCost = Number(process.env.SEGCOST);
-  const st = new SolveTracking(start, means, { up: process.env.UP ? Number(process.env.UP) : undefined });
+  MoveTracker.priorWeight = Number(process.env.PRIORW ?? 0);
+  if (process.env.KNOWN) SolveTracking.minKnown = MoveTracker.minKnown = Number(process.env.KNOWN);
+  const st = new SolveTracking(start, means, { up: process.env.UP ? Number(process.env.UP) : undefined, mirror: false });
   let events = 0;
   const eventList: Score["eventList"] = [];
   const truthKeys: string[] = [heldKey(start)];

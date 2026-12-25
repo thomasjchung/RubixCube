@@ -35,7 +35,9 @@ export function ReviewStep({ start, setup, result, drill, onNext }: Props) {
 
   // A test drill: save what the camera saw for tuning, once.
   useEffect(() => {
-    if (!drill) return;
+    // (once per result: React runs effects twice in development)
+    if (!drill || savedDrills.has(result)) return;
+    savedDrills.add(result);
     const name = drill.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
     if (result.log) download(new Blob([JSON.stringify(result.log)], { type: "application/json" }), `drill-${name}-${stamp()}.json`);
     if (result.video) setTimeout(() => download(result.video!, `drill-${name}-${stamp()}.${result.video!.type.includes("mp4") ? "mp4" : "webm"}`), 800);
@@ -191,6 +193,8 @@ function ExampleSolve({ review }: { review: SolveReview }) {
     </details>
   );
 }
+
+const savedDrills = new WeakSet<object>();
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 
