@@ -10,8 +10,10 @@ import {
 
 export interface TimedMove {
   move: string;
-  /** ms since the timer started */
+  /** ms since the timer started (when the move was seen done) */
   t?: number;
+  /** ms when the turn was first seen moving, if motion was tracked */
+  t0?: number;
 }
 
 /** Progress levels: 0 nothing, 1 cross, 2..5 cross + n pairs, 6 EO, 7 OLL, 8 OLL + CP, 9 solved. */

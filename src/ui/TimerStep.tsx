@@ -5,9 +5,9 @@ import { COLOR_HEX, normalizeMove, simplify, State } from "../cube/model";
 import { classifyLive, DEFAULT_MEANS, grabFrame, Lab, RGB, sampleGrid } from "../vision/colors";
 import { FaceTracker } from "../vision/cubeFinder";
 import { HandTimer, STOP_R, TimerMode, TimerPhase } from "../vision/handTimer";
-import { DEFAULT_PADS, loadHandLandmarker, loadPads, Pad, Point, readPalms, savePads } from "../vision/hands";
+import { DEFAULT_PADS, loadHandLandmarker, loadPads, Pad, Point, readHands, savePads } from "../vision/hands";
 import { LiveFace, LiveFaceDetector, squareFace } from "../vision/stickers";
-import { MoveTracker } from "../vision/tracker";
+import { FrameInput, SolveLog, SolveTracking } from "../vision/solveTracking";
 import { CameraStage, Overlay, PadState, PointerKind } from "./CameraStage";
 import { formatTime } from "./format";
 import { saveFrame } from "./saveFrame";
@@ -20,9 +20,13 @@ export interface SolveResult {
   moves: TimedMove[];
   source: MoveSource;
   trackedSolved: boolean;
+  /** camera recording of the solve, and where the timer started in it (ms) */
+  video?: Blob;
+  videoStart?: number;
+  /** what the tracker saw each frame, to replay it offline (npm run replay) */
+  log?: SolveLog;
 }
 
-const STABLE_FRAMES = 3;
 const MODE_KEY = "cfop-coach-timer-mode";
 
 interface Props {
@@ -53,6 +57,7 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const [source, setSource] = useState<MoveSource>(means ? "camera" : "none");
   const [handsStatus, setHandsStatus] = useState("Loading hand detection…");
   const [live, setLive] = useState<string[]>([]);
+  const [motion, setMotion] = useState("");
   const [smart, setSmart] = useState<SmartPuzzle | null>(null);
   const timeEl = useRef<HTMLDivElement>(null);
 
@@ -65,12 +70,13 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
   const video = useRef<HTMLVideoElement | null>(null);
   const m = useRef({
     space: false,
-    tracker: null as MoveTracker | null,
+    tracking: null as SolveTracking | null,
+    log: null as SolveLog | null,
+    recorder: null as MediaRecorder | null,
+    chunks: [] as Blob[],
+    recStart: 0,
     smartMoves: [] as TimedMove[],
-    lastKey: "",
-    stableCount: 0,
-    lastFull: "",
-    fullCount: 0,
+    lastLayer: "",
     /** center color of the face currently treated as the front (-1 = none yet) */
     frontColor: -1,
     drag: null as null | { pad: number; resize: boolean; dx: number; dy: number },
@@ -97,11 +103,26 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
 
   const begin = () => {
     const st = m.current;
-    st.tracker = source === "camera" ? new MoveTracker(start) : null;
+    const cal = means ?? DEFAULT_MEANS;
+    st.tracking = source === "camera" ? new SolveTracking(start, cal) : null;
+    st.log = source === "camera" ? { version: 1, start: Array.from(start), means: cal, frames: [] } : null;
     st.smartMoves = [];
-    st.lastKey = "";
-    st.lastFull = "";
     setLive([]);
+    setMotion("");
+    // Record the solve so the review can play it beside the 3D replay.
+    st.chunks = [];
+    st.recorder = null;
+    try {
+      const type = ["video/webm;codecs=vp9", "video/webm", "video/mp4"].find((t) => MediaRecorder.isTypeSupported(t));
+      const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 2_500_000 });
+      rec.ondataavailable = (e) => e.data.size && st.chunks.push(e.data);
+      rec.onstart = () => (st.recStart = performance.now());
+      st.recStart = performance.now();
+      rec.start(1000);
+      st.recorder = rec;
+    } catch {
+      /* recording unsupported: the review just won't have video */
+    }
   };
 
   const finish = (now: number) => {
@@ -109,12 +130,22 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     const ms = now - timer.current.startAt;
     let moves: TimedMove[] = [];
     let trackedSolved = false;
-    if (source === "camera" && st.tracker) {
-      const r = st.tracker.finish(ms);
+    if (source === "camera" && st.tracking) {
+      const r = st.tracking.finish(ms);
       moves = r.moves;
       trackedSolved = r.solved;
     } else if (source === "smart") moves = st.smartMoves;
-    onDone({ ms, moves, source, trackedSolved });
+    const log = st.log ? { ...st.log, moves, ms } : undefined;
+    const result: SolveResult = { ms, moves, source, trackedSolved, log };
+    const rec = st.recorder;
+    st.recorder = null;
+    if (!rec || rec.state === "inactive") return onDone(result);
+    const videoStart = timer.current.startAt - st.recStart;
+    // Keep a moment after the stop, then hand over the recording.
+    setTimeout(() => {
+      rec.onstop = () => onDone({ ...result, video: new Blob(st.chunks, { type: rec.mimeType }), videoStart });
+      rec.stop();
+    }, 300);
   };
 
   // Space bar works like a stackmat too; any key stops a running solve.
@@ -189,15 +220,29 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
     }
   };
 
+  const track = (input: FrameInput, t: number) => {
+    const st = m.current;
+    const r = st.tracking!.frame(input, t);
+    st.log?.frames.push({ t: Math.round(t), input: roundInput(input) });
+    const layer = r.motion.moving ? r.motion.layer ?? "" : "";
+    if (layer !== st.lastLayer) {
+      st.lastLayer = layer;
+      setMotion(layer);
+    }
+    const notation = st.tracking!.liveNotation();
+    setLive((prev) => (prev.join(" ") === notation.join(" ") ? prev : notation));
+  };
+
   const onFrame = (v: HTMLVideoElement, now: number): Overlay => {
     video.current = v;
     const st = m.current;
     const t = timer.current;
     t.aspect = v.videoWidth / v.videoHeight;
     let palms: Point[] = [];
+    let hands: Point[][] = [];
     if (lm.current) {
       try {
-        palms = readPalms(lm.current, v, now);
+        ({ palms, landmarks: hands } = readHands(lm.current, v, now));
       } catch {
         /* a dropped frame is fine */
       }
@@ -244,29 +289,20 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
           const reading = classify(rgbs);
           st.frontColor = reading[4];
           face = { ...geo, colors: reading.map((c) => (c >= 0 ? COLOR_HEX[c] : null)) };
-          // Faces around the front, read in their standard sticker order (top=U, right=R, bottom=D, left=L).
-          const view: Record<number, number[]> = { 2: reading };
           for (const sd of det?.sides ?? []) {
-            if (sd.seen < 7) continue; // side faces are seen at an angle; only use well-seen ones
-            const r = classify(sd.colors);
-            view[[0, 1, 3, 4][sd.side]] = r;
-            sideFaces.push({ corners: sd.corners, centers: sd.centers, colors: r.map((c) => (c >= 0 ? COLOR_HEX[c] : null)) });
+            if (sd.seen < 7) continue;
+            sideFaces.push({ corners: sd.corners, centers: sd.centers, colors: classify(sd.colors).map((c) => (c >= 0 ? COLOR_HEX[c] : null)) });
           }
-          if (t.phase === "running" && st.tracker) {
-            // Observe once the front has been steady for a few frames, and again whenever the
-            // whole view (front and sides) has been steady, since side faces come and go.
-            const frontKey = reading.join(",");
-            const fullKey = JSON.stringify(view);
-            st.stableCount = frontKey === st.lastKey ? st.stableCount + 1 : 1;
-            st.lastKey = frontKey;
-            st.fullCount = fullKey === st.lastFull ? st.fullCount + 1 : 1;
-            st.lastFull = fullKey;
-            if (st.stableCount === STABLE_FRAMES || (st.fullCount === STABLE_FRAMES && Object.keys(view).length > 1)) {
-              st.tracker.observe(st.fullCount >= STABLE_FRAMES ? view : reading, now - t.startAt);
-              setLive(st.tracker.liveNotation());
-            }
+          if (t.phase === "running" && st.tracking) {
+            const input: FrameInput = {
+              front: { centers: geo.centers, colors: rgbs, seen: det?.seen ?? 9 },
+              sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen })),
+              hands,
+              aspect: t.aspect,
+            };
+            track(input, now - t.startAt);
           }
-        }
+        } else if (t.phase === "running" && st.tracking) track({ front: null, sides: [], hands, aspect: t.aspect }, now - t.startAt);
       }
     }
 
@@ -357,10 +393,24 @@ export function TimerStep({ stream, start, means, onDone }: Props) {
               Save frame
             </button>
           </p>
+          {source === "camera" && locked && (
+            <p className="muted small">Turning: <b className="mono">{motion || "—"}</b></p>
+          )}
           <div className="live mono">{live.length ? live.join(" ") : <span className="muted">Moves appear here</span>}</div>
           <p className="muted small">{live.filter((x) => !"xyz".includes(x[0])).length} moves</p>
         </div>
       </div>
     </section>
   );
+}
+
+/** Round coordinates and colors so a solve log stays small. */
+function roundInput(i: FrameInput): FrameInput {
+  const pt = (p: { x: number; y: number }) => ({ x: Math.round(p.x * 1e4) / 1e4, y: Math.round(p.y * 1e4) / 1e4 });
+  const face = <F extends { centers: { x: number; y: number }[]; colors: RGB[] }>(f: F): F => ({
+    ...f,
+    centers: f.centers.map(pt),
+    colors: f.colors.map((c) => c.map(Math.round) as RGB),
+  });
+  return { front: i.front && face(i.front), sides: i.sides.map(face), hands: i.hands.map((h) => h.map(pt)), aspect: i.aspect };
 }

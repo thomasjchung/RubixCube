@@ -35,7 +35,7 @@ function demo() {
   const moves = stages.flatMap((s, i) => (i === 1 ? [...detour, ...s.suggestion.moves] : s.suggestion.moves));
   const result: SolveResult = {
     ms: moves.length * 280,
-    moves: moves.map((move, i) => ({ move, t: i * 280 })),
+    moves: moves.map((move, i) => ({ move, t0: i * 280 + 40, t: i * 280 + 220 })),
     source: "camera",
     trackedSolved: true,
   };

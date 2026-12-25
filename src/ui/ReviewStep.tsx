@@ -3,6 +3,7 @@ import { analyzeSolve, LEVEL_NAMES, SolveReview, StageReview, TimedMove } from "
 import { COLOR_NAMES, parseAlg, simplify, State } from "../cube/model";
 import { alg, formatTime } from "./format";
 import type { SolveResult } from "./TimerStep";
+import { SolveReplay } from "./SolveReplay";
 import { Twisty } from "./Twisty";
 
 interface Props {
@@ -52,6 +53,25 @@ export function ReviewStep({ start, setup, result, onNext }: Props) {
       )}
       {!tracked && (
         <p className="warn">No moves were recorded. Type your solution below (like a cstimer reconstruction) to get a review, or study the example solve.</p>
+      )}
+
+      {tracked && (
+        <>
+          <h3>Replay</h3>
+          <SolveReplay setup={setup} moves={moves} ms={result.ms} video={result.video} videoStart={result.videoStart} />
+          {(result.video || result.log) && (
+            <p className="muted small">
+              {result.video && <button className="link" onClick={() => download(result.video!, `solve-${stamp()}.${result.video!.type.includes("mp4") ? "mp4" : "webm"}`)}>Download video</button>}
+              {result.video && result.log && " · "}
+              {result.log && (
+                <button className="link" onClick={() => download(new Blob([JSON.stringify(result.log)], { type: "application/json" }), `solve-${stamp()}.json`)}>
+                  Download tracking data
+                </button>
+              )}
+              {" "}(to replay the tracker offline when it got a solve wrong)
+            </p>
+          )}
+        </>
       )}
 
       <details className="recon" open={!tracked || (result.source === "camera" && !result.trackedSolved)}>
@@ -159,4 +179,14 @@ function ExampleSolve({ review }: { review: SolveReview }) {
       ))}
     </details>
   );
+}
+
+const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+
+function download(blob: Blob, name: string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

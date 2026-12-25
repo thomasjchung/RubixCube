@@ -68,8 +68,16 @@ export const inPad = (p: Point, r: Pad) => p.x >= r.x && p.x <= r.x + r.w && p.y
 
 /** Palm centers in displayed (mirrored) normalized coordinates, sorted left to right. */
 export function readPalms(lm: HandLandmarker, video: HTMLVideoElement, now: number): Point[] {
+  return readHands(lm, video, now).palms;
+}
+
+/**
+ * Palm centers (displayed, mirrored coordinates, sorted left to right) and every hand's 21
+ * landmarks (raw, unmirrored frame fractions, like the face detector's), for masking fingers.
+ */
+export function readHands(lm: HandLandmarker, video: HTMLVideoElement, now: number): { palms: Point[]; landmarks: Point[][] } {
   const res = lm.detectForVideo(video, now);
-  return res.landmarks
+  const palms = res.landmarks
     .map((pts) => {
       const ids = [0, 5, 9, 13, 17];
       const x = ids.reduce((s, i) => s + pts[i].x, 0) / ids.length;
@@ -77,4 +85,5 @@ export function readPalms(lm: HandLandmarker, video: HTMLVideoElement, now: numb
       return { x: 1 - x, y };
     })
     .sort((a, b) => a.x - b.x);
+  return { palms, landmarks: res.landmarks.map((pts) => pts.map((p) => ({ x: p.x, y: p.y }))) };
 }

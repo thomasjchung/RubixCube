@@ -103,3 +103,13 @@ article.stage header { display: flex; justify-content: space-between; align-item
 .seg.horizontal { flex-direction: row; }
 .seg.horizontal button { flex: 1; text-align: center; }
 .cam canvas { touch-action: none; }
+.replay-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 760px) { .replay-cols { grid-template-columns: 1fr; } }
+.replay-video { width: 100%; border-radius: 10px; background: #000; transform: scaleX(-1); display: block; }
+.replay-video { cursor: pointer; }
+.scrub { padding: 0; margin: 8px 0 0; accent-color: var(--accent); }
+.replay-moves { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+.replay-moves .mv { padding: 2px 7px; border-radius: 6px; font: inherit; font-size: 14px; background: #0f131b; color: var(--muted); }
+.replay-moves .mv.done { color: var(--text); }
+.replay-moves .mv.rot { color: #b9a5ff; }
+.replay-moves .mv.cur { background: var(--accent); border-color: var(--accent); color: #fff; }

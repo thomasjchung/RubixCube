@@ -47,20 +47,28 @@ Open `http://localhost:5173/?demo` to see the review screen with a made-up solve
 
 ## Move tracking: be aware
 
-- **Camera (experimental).** A webcam only sees the face pointed at it, and hands cover stickers, so moves can't be
-  read directly. The tracker keeps many guesses about the cube's state and, whenever the view holds still for
-  ~100 ms, keeps the move sequences (up to 2–3 moves) that best explain what it sees. It reads every visible face:
-  the front plus the faces above, beside or below it, each put in standard sticker order using the edge it shares
-  with the front. Centers never move relative to each other, so a mismatched center counts much more than an
-  ordinary sticker, and the front stays the same face (recognized by its center color) while it's still reasonably
-  head-on, so tilting the cube doesn't register as a rotation. In simulation, with hidden and misread stickers, seeing
-  the side faces took recovery from 1 of 6 solves to 6 of 6. Turns hidden at the time, such
-  as B, are inferred once their effect becomes visible. In simulation it reconstructs full solves reliably. The cube is found
-  anywhere in the frame (it searches near your hands first), but the face must be roughly upright and facing the
-  camera. On a real cube it works best with **slow, deliberate turning, one face toward the camera, and good, even
-  lighting**. It will
-  lose track at real speedsolving speed. When it does, the review says where. Fix the reconstruction text and
-  re-analyze.
+- **Camera (experimental).** A webcam only sees the faces pointed at it, and hands cover stickers, so moves can't be
+  read directly. Two signals are combined:
+  - **Motion cues** (`src/vision/motion.ts`): frame to frame, which stickers change. Each layer has its own pattern
+    on the faces in view (U: the front's top row, the sides' top rows and the whole top face but its center; R: the
+    right column; F: every front sticker but the center; y: everything), derived from the move permutations. A burst
+    of motion is split into turns afterwards (best segmentation over the whole burst), and each turn tells the tracker
+    which layer moved even when no colors could be read. Stickers under a finger (MediaPipe hand landmarks) are left
+    out of both signals, and a face grid that jumps between frames isn't counted as motion.
+  - **Readings** whenever the cube is still, each sticker voted over the last 3 frames. Between two quick turns, the
+    stickers the second turn isn't moving already show how far the first went (R vs R' vs R2).
+
+  The tracker keeps up to 600 guesses of the cube's state between readings; when a reading fits none of them, it
+  replays the motion since the last good reading with a much wider search. Moves no motion accounts for cost extra,
+  so a misread sticker no longer gets "explained" by invented moves. In simulation (fingers, misreads, blur, sides
+  seen 60% of the time), a ~3 TPS solve at 30 fps is followed start to finish 8/8 times (the previous still-frame
+  tracker: 0/8, losing track in the first 10%); at ~5 TPS with turns running into each other it follows about half
+  of each solve. It still needs one face roughly toward the camera and even lighting.
+
+  The review replays the whole solve in 3D on its real clock, rotations included, beside the camera recording.
+  **Download tracking data** there saves what the tracker saw; `LOG=solve.json MOVES="what you did" npm run replay`
+  replays it offline and says where it went wrong. `VIDEO=clip.mp4 FROM=2 TO=7 npm run replay-video` runs the whole
+  pipeline on any video (needs ffmpeg).
 - **Smart cube.** "Connect smart cube" uses Web Bluetooth through cubing.js (GAN, Giiker, and similar cubes, in Chrome).
   This gives exact move tracking.
 - **Off.** Type your solution after the solve, like a cstimer reconstruction.
