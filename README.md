@@ -53,17 +53,38 @@ Open `http://localhost:5173/?demo` to see the review screen with a made-up solve
     on the faces in view (U: the front's top row, the sides' top rows and the whole top face but its center; R: the
     right column; F: every front sticker but the center; y: everything), derived from the move permutations. A burst
     of motion is split into turns afterwards (best segmentation over the whole burst), and each turn tells the tracker
-    which layer moved even when no colors could be read. Stickers under a finger (MediaPipe hand landmarks) are left
-    out of both signals, and a face grid that jumps between frames isn't counted as motion.
-  - **Readings** whenever the cube is still, each sticker voted over the last 3 frames. Between two quick turns, the
-    stickers the second turn isn't moving already show how far the first went (R vs R' vs R2).
+    which layer moved even when no colors could be read. A sticker by a finger (MediaPipe hand landmarks) is left
+    out only when what was sampled is skin; the face grid holds still through a turn (a fit that hops to another
+    window of stickers, or spins with an F turn, is believed only once it holds for several frames); and a change of
+    the facing center's color marks a rotation.
+  - **Readings** whenever the cube is still and the grid has settled, each sticker agreed on over the last 3 frames,
+    leaving out stickers that look caught mid-turn (not uniform). A reading very different from the last one must
+    hold for a few frames (a grid that slid onto the wrong stickers gives one for a frame or two), and no single
+    reading can cost a guess more than a cap. Colors are matched mostly by hue, since glare changes lightness and
+    saturation (green turns mint, not white). Between two quick turns, and on every frame of a turn, the stickers
+    the turn isn't moving already show the cube's state.
 
-  The tracker keeps up to 600 guesses of the cube's state between readings; when a reading fits none of them, it
-  replays the motion since the last good reading with a much wider search. Moves no motion accounts for cost extra,
-  so a misread sticker no longer gets "explained" by invented moves. In simulation (fingers, misreads, blur, sides
-  seen 60% of the time), a ~3 TPS solve at 30 fps is followed start to finish 8/8 times (the previous still-frame
-  tracker: 0/8, losing track in the first 10%); at ~5 TPS with turns running into each other it follows about half
-  of each solve. It still needs one face roughly toward the camera and even lighting.
+  The tracker keeps up to 600 guesses of the cube's state between readings; when a reading fits none of them it
+  replays the motion since the last good reading with a much wider search, and (after the solve) searches up to 4
+  unseen turns plus any change of hold. Moves no motion accounts for cost extra, so a misread sticker doesn't get
+  "explained" by invented moves.
+
+  **After the solve**, it's tracked again from everything the camera saw (in a worker, so the page stays
+  responsive), with the deeper search live tracking can't afford; the review uses whichever result ends solved.
+
+  **Camera placement matters most.** Seen corner-on and a little from above (front, top and one side in view), turns
+  of the back and sides show up on the visible faces; seen straight-on, a B turn is invisible until the cube is
+  rotated, and a mistake there can't be caught in time.
+
+  **How well it works**, measured on rendered solve videos with exact ground truth (`RENDER=1 npm run bench-render`:
+  a software-rendered cube at various angles, layers turning part-way, motion blur, fingers drifting over the
+  cube; 9 setups x 3 solves): 60% of turns followed before the first slip and 12 of 27 solves tracked start to
+  finish, including all 9 corner-view solves at 2, 4 and 7 turns per second. Straight-on views at 7 TPS, slow
+  straight-on solves with fingers shifting, and a steep overhead camera are the weak spots. The turn detector alone
+  names 85% of real turns correctly. On real competition footage (`BENCH=1 npm run bench`, world-record solves
+  with published reconstructions) it doesn't work yet: 9-10 TPS, the cube small, moving, and seen at an angle,
+  colors washed out by studio lights. Stickerless cubes aren't detected at all (the detector looks for stickers on
+  black plastic).
 
   The review replays the whole solve in 3D on its real clock, rotations included, beside the camera recording.
   **Download tracking data** there saves what the tracker saw; `LOG=solve.json MOVES="what you did" npm run replay`

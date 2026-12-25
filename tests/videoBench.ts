@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { PNG } from "pngjs";
 import { applyMoves, isSolved, ORIENTATIONS, parseAlg, rotationTo, solved, State, stateKey } from "../src/cube/model";
 import { autoCalibrate, classifyLive, DEFAULT_MEANS, Lab, RGB } from "../src/vision/colors";
-import { LAYERS } from "../src/vision/motion";
+import { LAYERS, MOTION, setTurnPriors } from "../src/vision/motion";
 import { FrameInput, SolveTracking } from "../src/vision/solveTracking";
 import { MoveTracker } from "../src/vision/tracker";
 import { LiveFaceDetector, whenReady } from "../src/vision/stickers";
@@ -208,6 +208,8 @@ export function score(clip: Clip, det: Detected, means: Lab[], log = false, trut
   if (process.env.STALE) SolveTracking.staleMs = Number(process.env.STALE);
   SolveTracking.duringChecks = process.env.DURING !== "0";
   SolveTracking.voteMs = Number(process.env.VOTEMS ?? 66);
+  if (process.env.PRIORS) setTurnPriors(JSON.parse(process.env.PRIORS));
+  if (process.env.SEGCOST) MOTION.segmentCost = Number(process.env.SEGCOST);
   const st = new SolveTracking(start, means);
   let events = 0;
   const eventList: Score["eventList"] = [];

@@ -31,9 +31,18 @@ const MOVED: Uint8Array[] = LAYERS.map((layer) => {
 });
 
 // Wide and whole-cube moves are rarer than face turns; slices in between.
-const LAYER_PRIOR = LAYERS.map((b) =>
-  b.length === 2 ? -1.2 : "URFDLB".includes(b) ? 0 : "MES".includes(b) ? -0.7 : "xyz".includes(b) ? -0.5 : -1,
-);
+/** Log prior of each kind of turn (outer layers are the most common). Tunable for the benchmarks. */
+export const TURN_PRIORS = { outer: 0, slice: -0.7, rotation: -0.5, wide: -1, pair: -1.2 };
+let LAYER_PRIOR = priors();
+function priors() {
+  const p = TURN_PRIORS;
+  return LAYERS.map((b) => (b.length === 2 ? p.pair : "URFDLB".includes(b) ? p.outer : "MES".includes(b) ? p.slice : "xyz".includes(b) ? p.rotation : p.wide));
+}
+/** Recompute after changing TURN_PRIORS. */
+export function setTurnPriors(p: Partial<typeof TURN_PRIORS>) {
+  Object.assign(TURN_PRIORS, p);
+  LAYER_PRIOR = priors();
+}
 
 /** A finished burst of motion. */
 export interface TurnEvent {
@@ -72,7 +81,7 @@ interface BurstFrame {
 }
 
 /** Cost of starting another turn within a burst. */
-const SEGMENT_COST = 4;
+export const MOTION = { segmentCost: 4 };
 
 export interface FrameMotion {
   moving: boolean;
@@ -180,7 +189,7 @@ export class MotionDetector {
 
   /**
    * Split the finished burst into turns: choose segments, each one layer, that best explain the
-   * frames, paying SEGMENT_COST per turn. A frame between two turns (both moving at once) can be
+   * frames, paying MOTION.segmentCost per turn. A frame between two turns (both moving at once) can be
    * left out as noise. Each turn becomes an event.
    */
   private close() {
@@ -198,7 +207,7 @@ export class MotionDetector {
         const v = pre[j][l] - pre[i][l] + LAYER_PRIOR[l];
         if (v > best) [best, bl] = [v, l];
       }
-      return [best - SEGMENT_COST, bl] as const;
+      return [best - MOTION.segmentCost, bl] as const;
     };
     // dp[j] = best score for frames 0..j-1; back[j] = [start of last piece, layer or -1 for a noise frame]
     const dp = new Float64Array(n + 1).fill(-Infinity);

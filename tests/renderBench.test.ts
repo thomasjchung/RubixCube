@@ -96,6 +96,7 @@ const RENDER = process.env.RENDER;
         stages.reduce((i, st) => (ends.add(i + st.length), i + st.length), 0);
         const turns = schedule(moves, ends, sc, r);
         const total = turns[turns.length - 1].t1 + 0.6;
+        if (process.env.OUT) console.log(`  scramble: ${scramble.join(" ")}`);
         if (process.env.TRACE) console.log("  truth:", turns.map((tu) => `${tu.mv}@${tu.t0.toFixed(2)}-${tu.t1.toFixed(2)}`).join(" "));
         const detector = new LiveFaceDetector(cv);
         let frames: FrameInput[] = [];
@@ -145,8 +146,8 @@ const RENDER = process.env.RENDER;
                 if (px >= 0 && py >= 0 && px < W && py < H) png.data.set([...col, 255], (py * W + px) * 4);
               }
             };
-            for (const c of v?.centers ?? []) dot(c.x * W, c.y * H, 3, [255, 0, 255]);
-            for (const sd of v?.sides ?? []) for (const c of sd.centers) dot(c.x * W, c.y * H, 2, [0, 255, 255]);
+            if (!process.env.CLEAN) for (const c of v?.centers ?? []) dot(c.x * W, c.y * H, 3, [255, 0, 255]);
+            if (!process.env.CLEAN) for (const sd of v?.sides ?? []) for (const c of sd.centers) dot(c.x * W, c.y * H, 2, [0, 255, 255]);
             writeFileSync(join(outDir, `f${String(i).padStart(4, "0")}.png`), PNG.sync.write(png));
           }
           frames.push({
