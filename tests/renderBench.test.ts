@@ -213,6 +213,12 @@ const RENDER = process.env.RENDER;
           evStats.named += named; evStats.missed += missed; evStats.turns += turns.length; evStats.spurious += spurious;
           console.log(`  turns: ${named}/${turns.length} named right, ${missed} missed, ${spurious} spurious bursts; wrong: ${[...conf].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k}×${n}`).join(" ")}`);
         }
+        if (s.right < s.turns) {
+          const nonRot = turns.filter((tu) => !"xyz".includes(tu.mv[0]));
+          const slip = nonRot[s.right];
+          const ctx = turns.filter((tu) => Math.abs(tu.t0 - (slip?.t0 ?? 0)) < 1).map((tu) => (tu === slip ? `[${tu.mv}]` : tu.mv)).join(" ");
+          console.log(`  slip at ${slip?.t0.toFixed(2)}s: ${ctx}`);
+        }
         console.log(`${sc.name} #${seed}: right through turn ${s.right} of ${s.turns}, ${(s.visited * 100).toFixed(0)}% of states visited${s.solved ? ", solved" : ""}; face found in ${s.seen}/${s.frames} frames; ${s.events} turns seen (${moves.length} actual)`);
       }
     console.log(`TURN DETECTOR: ${evStats.named}/${evStats.turns} named right (${((evStats.named / evStats.turns) * 100).toFixed(0)}%), ${evStats.missed} missed, ${evStats.spurious} spurious`);
