@@ -96,6 +96,37 @@ function flatten(view: View) {
   return { pos, col, wt };
 }
 
+/**
+ * The same reading as if the front's grid had slid one row or column onto a neighbouring face
+ * (a camera a little above the cube sees the top face's front row right above the front, and a
+ * fit can take it for the front's top row). Each is the front's stickers mapped to where they
+ * would really be; other faces are kept.
+ */
+const SLIDES: ((r: number, c: number) => number)[] = [
+  (r, c) => (r === 0 ? 6 + c : 18 + (r - 1) * 3 + c), // slid up: top row is the top face's
+  (r, c) => (r === 2 ? 27 + c : 18 + (r + 1) * 3 + c), // slid down: bottom row is the bottom face's
+  (r, c) => (c === 2 ? 9 + r * 3 : 18 + r * 3 + c + 1), // slid right: right column is the right face's
+  (r, c) => (c === 0 ? 36 + r * 3 + 2 : 18 + r * 3 + c - 1), // slid left: left column is the left face's
+];
+/** extra cost of reading a view as slid */
+const SLIDE_COST = 1.5;
+
+function slidViews(view: View) {
+  const front = faceList(view).find(([f]) => f === 2)?.[1];
+  if (!front) return [];
+  const rest = flatten(Object.fromEntries(faceList(view).filter(([f]) => f !== 2)));
+  return SLIDES.map((map) => {
+    const pos = [...rest.pos], col = [...rest.col], wt = [...rest.wt];
+    front.forEach((c, k) => {
+      if (c < 0) return;
+      pos.push(map(Math.floor(k / 3), k % 3));
+      col.push(c);
+      wt.push(MISMATCH_COST);
+    });
+    return { pos, col, wt };
+  });
+}
+
 interface Hyp {
   state: State;
   moves: TimedMove[];
@@ -176,6 +207,10 @@ export class MoveTracker {
   private anchor: Hyp[] | null = null;
   private log: ({ ev: TurnEvent } | { view: View; weight: number })[] = [];
 
+  /** whether a reading may be one whose grid slid a row or column (see SLIDES) */
+  static slides = true;
+  /** how much the hands' reading of a turn counts (see handModel.ts); 0 turns it off */
+  static handWeight = 0.6;
   /** how likely a turn is after the one before, in CFOP solves (see movePrior.ts); 0 turns it off */
   static priorWeight = 0;
   /** turns are named from the camera's side, which is the solver's mirrored by a y2 when the camera faces them */
@@ -258,6 +293,21 @@ export class MoveTracker {
       if (b.length === 2)
         for (const m1 of amounts(b[0])) for (const m2 of amounts(b[1])) opts.push({ moves: [m1, m2], cost: 1.1 + c });
       else for (const mv of amounts(b)) opts.push({ moves: [mv], cost: 0.3 + MOVE_COST(mv) * 0.4 + c + (mv.endsWith("2") ? 0.15 : 0) });
+    }
+    // The hands' reading of the turn: turns they find likely are tried even when the cube's
+    // motion pattern didn't suggest that layer, and each option costs more the less the hands
+    // agree with it.
+    if (ev.hand && MoveTracker.handWeight) {
+      const top = Math.max(...ev.hand.values());
+      for (const [mv, p] of ev.hand) {
+        if (p < 0.12 || opts.some((o) => o.moves.length === 1 && o.moves[0] === mv)) continue;
+        if (this.upright && "xz".includes(mv[0])) continue;
+        const l = LAYERS.indexOf(mv[0]);
+        const pl = Math.max(l >= 0 ? ev.p[l] : 0, 0.01);
+        opts.push({ moves: [mv], cost: 0.3 + MOVE_COST(mv) * 0.4 - GUIDED_WEIGHT * Math.log(pl) });
+      }
+      for (const o of opts)
+        if (o.moves.length === 1) o.cost += MoveTracker.handWeight * (Math.log(top) - Math.log(Math.max(ev.hand.get(o.moves[0]) ?? 0.01, 0.01)));
     }
     const next: Hyp[] = [];
     for (const h of hyps)
@@ -344,9 +394,15 @@ export class MoveTracker {
     // A reading of many stickers (front and sides) that disagrees is real evidence; a front-only
     // one that disagrees is as likely a grid that slid. Cap accordingly.
     const cap = Math.max(MoveTracker.outlierCap, 0.2 * wt.reduce((a, b) => a + b, 0));
+    const slides = MoveTracker.slides ? slidViews(view) : [];
     const mismatch = (s: State, src: Uint8Array) => {
       let m = 0;
       for (let n = 0; n < pos.length; n++) if (s[src[pos[n]]] !== col[n]) m += wt[n];
+      for (const v of slides) {
+        let ms = SLIDE_COST;
+        for (let n = 0; n < v.pos.length && ms < m; n++) if (s[src[v.pos[n]]] !== v.col[n]) ms += v.wt[n];
+        if (ms < m) m = ms;
+      }
       return m;
     };
 

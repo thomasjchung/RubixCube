@@ -56,6 +56,8 @@ export interface TurnEvent {
   frames: number;
   /** when another turn followed straight on: its first frame and layer (whose other stickers already show this turn's result) */
   after?: { t: number; layer: string };
+  /** what the hands say the turn was: probability per turn, named from the camera's side */
+  hand?: Map<string, number>;
 }
 
 /** Lab color per sticker position (U R F D L B x 9, camera-relative), or null where not seen. */

@@ -27,6 +27,9 @@ export function scoreDrill(log: SolveLog, trace = false) {
   SolveTracking.minUniform = Number(process.env.UNIF ?? 0.55);
   const up = process.env.UP === "none" ? undefined : log.up;
   MoveTracker.priorWeight = Number(process.env.PRIORW ?? 0);
+  MoveTracker.handWeight = Number(process.env.HANDW ?? 0.6);
+  SolveTracking.handEvents = process.env.HANDEV !== "0";
+  MoveTracker.slides = process.env.SLIDES !== "0";
   const st = new SolveTracking(start, log.means, { up, mirror: process.env.MIRROR ? process.env.MIRROR === "1" : (log.facing ?? true) });
   const held = (s: State) => stateKey(applyMoves(s, rotationTo(s, 0, 2)));
   const events: string[] = [];

@@ -8,6 +8,8 @@ import type { State } from "../cube/model";
 import { classifyLive, rgbToLab, type Lab, type RGB } from "./colors";
 import { coveredByHands, LAYERS, MotionDetector, movedBy, type FrameMotion, type Pt, type Sample, type TurnEvent } from "./motion";
 import { MoveTracker } from "./tracker";
+import { handPeak, HandFrame, handTurnProbs, sortHands } from "./handModel";
+import { mirrorY2 } from "../cube/model";
 
 export interface FaceSample {
   /** sticker centers, raw (unmirrored) frame fractions */
@@ -74,6 +76,8 @@ const CONFIRM_FRAMES = 3;
 const SETTLE_FRAMES = 3;
 /** after this long without a reading, take a looser one */
 const STALE_MS = Infinity;
+/** a hand-only turn is the fastest finger motion within this many ms either side */
+const HAND_SEP = 450;
 const DURING_WEIGHT = 0.15;
 /** a sticker less uniform than this is caught mid-turn (or under glare): not read */
 const MIN_UNIFORM = 0.55;
@@ -89,6 +93,8 @@ export class SolveTracking {
   static voteMs = VOTE_MS;
   static minKnown = MIN_KNOWN;
   static minUniform = MIN_UNIFORM;
+  /** also take turns seen only in the hands */
+  static handEvents = true;
   /** check the stickers a turn isn't moving on every frame of it */
   static duringChecks = true;
   readonly tracker: MoveTracker;
@@ -102,6 +108,10 @@ export class SolveTracking {
   private prevFront = -1;
   private accepted: number[] | null = null;
   private settled = 0;
+  private handFrames: HandFrame[] = [];
+  private lastHandPeak = -Infinity;
+  private cubeTurns: { t0: number; t1: number }[] = [];
+  private cubeX = 0.5;
   /** how many frames passed each condition for a reading (for tuning) */
   readonly gates = { frames: 0, quiet: 0, settled: 0, still: 0, known: 0, read: 0 };
   private lastRead = 0;
@@ -141,6 +151,11 @@ export class SolveTracking {
   }
 
   frame(raw: FrameInput, t: number): FrameResult {
+    // Hands, as the solver's right and left (camera facing the solver), for reading turns from them.
+    if (raw.front) this.cubeX = raw.front.centers[4].x;
+    this.handFrames.push({ t, ...sortHands(raw.hands, this.cubeX) });
+    while (this.handFrames.length && this.handFrames[0].t < t - 2500) this.handFrames.shift();
+    if (SolveTracking.handEvents) this.handTurns(t);
     // A face from the color-only fallback finder (no outlines, so no uniformity measured) is often
     // a patch of wall or skin that happens to look like stickers: not used for tracking.
     if (raw.front && !raw.front.uniform) raw = { ...raw, front: null, sides: [] };
@@ -159,11 +174,13 @@ export class SolveTracking {
         (covered[k] && skinLike(rgb)) || (fs.uniform && fs.uniform[k] < SolveTracking.minUniform) ? -1 : classifyLive(rgb, this.means),
       );
       if (f === 2) result.front = reading;
-      if (f === 2 || fs.seen >= SIDE_MIN_SEEN) {
+      // (the top face read as the main face, the camera above the cube, counts like a front)
+      const main = f === 2 || (f === 0 && !input.front && this.opts.up !== undefined);
+      if (main || fs.seen >= SIDE_MIN_SEEN) {
         view[f] = reading;
         if (side >= 0) result.sides.push({ side, colors: reading });
       }
-      if (f === 2 || fs.seen >= SIDE_MIN_SEEN_MOTION)
+      if (main || fs.seen >= SIDE_MIN_SEEN_MOTION)
         fs.colors.forEach((rgb, k) => {
           // Fingers sit right where layers turn, so a sticker by a finger still counts unless
           // what was sampled is the finger itself.
@@ -304,7 +321,44 @@ export class SolveTracking {
     return this.pending.n >= CONFIRM_FRAMES;
   }
 
-  private turned(ev: TurnEvent) {
+  /**
+   * Turns seen only in the hands: a moment the fingers moved most within HAND_SEP ms either side,
+   * with no turn the cube's own motion reported around it (fingers can hide the turning layer
+   * completely), becomes a turn named by the hand model.
+   */
+  private handTurns(t: number) {
+    const fr = this.handFrames;
+    const tp = t - HAND_SEP;
+    if (fr.length < 3 || fr[0].t > tp - HAND_SEP || tp <= this.lastHandPeak) return;
+    const peak = handPeak(fr, tp - HAND_SEP, t);
+    if (peak === null || Math.abs(peak - tp) > 40) return;
+    this.lastHandPeak = peak;
+    if (this.motion.active || this.cubeTurns.some((c) => c.t0 - 250 <= peak && peak <= c.t1 + 250)) return;
+    const probs = handTurnProbs(fr, peak);
+    const hand = new Map<string, number>();
+    for (const [mv, p] of probs) hand.set(this.opts.mirror ? mirrorY2(mv) : mv, p);
+    const p = LAYERS.map((b) => [...hand].filter(([mv]) => mv[0] === b && b.length === 1).reduce((a, [, v]) => a + v, 0));
+    const z = p.reduce((a, b) => a + b, 0) || 1;
+    this.turned({ t0: peak - 150, t1: peak + 150, p: p.map((v) => v / z), pNone: 0.35, frames: 0, hand }, false);
+  }
+
+  /** Attach what the hands say the turn was, from the moment in it the fingers moved most. */
+  private withHands(ev: TurnEvent): TurnEvent {
+    if (!this.handFrames.length) return ev;
+    const peak = handPeak(this.handFrames, ev.t0 - 150, ev.t1 + 150);
+    if (peak === null) return ev;
+    const probs = handTurnProbs(this.handFrames, peak);
+    const hand = new Map<string, number>();
+    for (const [mv, p] of probs) hand.set(this.opts.mirror ? mirrorY2(mv) : mv, p);
+    return { ...ev, hand };
+  }
+
+  private turned(ev: TurnEvent, fromCube = true) {
+    if (fromCube) {
+      ev = this.withHands(ev);
+      this.cubeTurns.push({ t0: ev.t0, t1: ev.t1 });
+      if (this.cubeTurns.length > 20) this.cubeTurns.shift();
+    }
     // Motion around a change of the facing center is a rotation, whatever layer pattern the
     // frames showed while the grid hopped from face to face. (Slices and wide turns move the
     // center too, but counting them here measured worse: they're rarer, and their own pattern
