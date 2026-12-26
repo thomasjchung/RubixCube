@@ -30,6 +30,25 @@ export interface SolveResult {
 }
 
 const MODE_KEY = "cfop-coach-timer-mode";
+/** a paced drill's first move is called this long after the timer starts */
+const PACE_LEAD_MS = 1500;
+
+let audio: AudioContext | null = null;
+/** A short tick for the beat. */
+function tick() {
+  try {
+    audio ??= new AudioContext();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 1200;
+    g.gain.setValueAtTime(0.15, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.06);
+    o.connect(g).connect(audio.destination);
+    o.start();
+    o.stop(audio.currentTime + 0.07);
+  } catch {
+    /* no audio */
+  }
+}
 const FACING_KEY = "cfop-coach-camera-facing";
 
 const UPRIGHT_KEY = "cfop-coach-keeps-bottom";
@@ -97,6 +116,8 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
   const [analyzing, setAnalyzing] = useState(false);
   const [facing, setFacing] = useState(cameraFacesYou);
   const [upright, setUpright] = useState(keepsBottom);
+  const [paced, setPaced] = useState(true);
+  const [tempo, setTempo] = useState(800);
   const [smart, setSmart] = useState<SmartPuzzle | null>(null);
   const timeEl = useRef<HTMLDivElement>(null);
 
@@ -147,7 +168,7 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
     const up = upright ? start[4] : undefined;
     st.tracking = source === "camera" ? new SolveTracking(start, cal, { up, mirror: facing }) : null;
     st.log = source === "camera"
-      ? { version: 1, start: Array.from(start), means: cal, frames: [], up, facing, expected: drill?.moves, drill: drill?.name }
+      ? { version: 1, start: Array.from(start), means: cal, frames: [], up, facing, expected: drill?.moves, drill: drill?.name, cues: drill && paced ? [] : undefined }
       : null;
     st.smartMoves = [];
     setLive([]);
@@ -288,6 +309,26 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
     setLive((prev) => (prev.join(" ") === notation.join(" ") ? prev : notation));
   };
 
+  // A paced drill calls out one move per beat (with a tick), so the recording says when each
+  // move happened: labeled examples of what each turn looks like, hands included.
+  const cueEl = useRef<HTMLDivElement>(null);
+  const cue = useRef(-2);
+  const pace = (elapsed: number) => {
+    if (!drill || !cueEl.current) return;
+    const i = elapsed < 0 ? -2 : Math.floor((elapsed - PACE_LEAD_MS) / tempo);
+    if (i === cue.current) return;
+    cue.current = i;
+    const mv = drill.moves;
+    if (i === -2) cueEl.current.textContent = "Start the timer, then follow the moves on the beat";
+    else if (i < 0) cueEl.current.textContent = "Get ready…";
+    else if (i >= mv.length) cueEl.current.textContent = "Done: stop the timer";
+    else {
+      cueEl.current.innerHTML = `<b>${mv[i]}</b> <span class="muted">${mv.slice(i + 1, i + 4).join(" ")}</span>`;
+      tick();
+      m.current.log?.cues?.push({ move: mv[i], t: Math.round(PACE_LEAD_MS + i * tempo) });
+    }
+  };
+
   const onFrame = (v: HTMLVideoElement, now: number): Overlay => {
     video.current = v;
     const st = m.current;
@@ -295,9 +336,10 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
     t.aspect = v.videoWidth / v.videoHeight;
     let palms: Point[] = [];
     let hands: Point[][] = [];
+    let handedness: string[] = [];
     if (lm.current) {
       try {
-        ({ palms, landmarks: hands } = readHands(lm.current, v, now));
+        ({ palms, landmarks: hands, handedness } = readHands(lm.current, v, now));
       } catch {
         /* a dropped frame is fine */
       }
@@ -311,6 +353,7 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
       return {};
     }
     if (timeEl.current) timeEl.current.textContent = formatTime(t.phase === "running" ? now - t.startAt : 0);
+    if (drill && paced) pace(t.phase === "running" ? now - t.startAt : -1);
 
     // Camera move tracking: find the cube wherever it is (searching near the hands first).
     let face: Overlay["face"] = null;
@@ -349,18 +392,19 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
             sideFaces.push({ corners: sd.corners, centers: sd.centers, colors: classify(sd.colors).map((c) => (c >= 0 ? COLOR_HEX[c] : null)) });
           }
           // (only the shape detector's faces: the color-only fallback often lands on a wall or skin)
-          if (t.phase === "running" && st.tracking && !det) track({ front: null, sides: [], hands, aspect: t.aspect }, now - t.startAt);
+          if (t.phase === "running" && st.tracking && !det) track({ front: null, sides: [], hands, handedness, aspect: t.aspect }, now - t.startAt);
           else if (t.phase === "running" && st.tracking) {
             const input: FrameInput = {
               front: { centers: geo.centers, colors: rgbs, seen: det?.seen ?? 9, uniform: det?.uniform },
               sides: (det?.sides ?? []).map((sd) => ({ side: sd.side, centers: sd.centers, colors: sd.colors, seen: sd.seen, uniform: sd.uniform })),
               hands,
+              handedness,
               aspect: t.aspect,
               shift: det?.shift,
             };
             track(input, now - t.startAt);
           }
-        } else if (t.phase === "running" && st.tracking) track({ front: null, sides: [], hands, aspect: t.aspect }, now - t.startAt);
+        } else if (t.phase === "running" && st.tracking) track({ front: null, sides: [], hands, handedness, aspect: t.aspect }, now - t.startAt);
       }
     }
 
@@ -401,8 +445,20 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
         <p className="drill-note">
           <b>Test drill: {drill.name}.</b> From solved (white on the bottom, green in front), do:{" "}
           <span className="mono">{drill.moves.join(" ")}</span>. {drill.tip}
+          <span className="row small">
+            <label className="check">
+              <input type="checkbox" checked={paced} disabled={locked} onChange={(e) => setPaced(e.target.checked)} /> Call out the moves on a beat
+            </label>
+            {paced &&
+              ([["Slow", 1200], ["Medium", 800], ["Fast", 500]] as const).map(([label, ms]) => (
+                <button key={ms} className={tempo === ms ? "on" : "ghost"} disabled={locked} onClick={() => setTempo(ms)}>
+                  {label}
+                </button>
+              ))}
+          </span>
         </p>
       )}
+      {drill && paced && <div ref={cueEl} className="cue mono" />}
       <div className={`timer ${phase}`}>
         <div ref={timeEl} className="time mono">0.00</div>
         <div className="status">{analyzing ? "Analyzing your solve…" : statusText}</div>
@@ -507,7 +563,11 @@ export function TimerStep({ stream, start, means, drill, onDone }: Props) {
 
 /** Round coordinates and colors so a solve log stays small. */
 function roundInput(i: FrameInput): FrameInput {
-  const pt = (p: { x: number; y: number }) => ({ x: Math.round(p.x * 1e4) / 1e4, y: Math.round(p.y * 1e4) / 1e4 });
+  const pt = (p: { x: number; y: number; z?: number }) => ({
+    x: Math.round(p.x * 1e4) / 1e4,
+    y: Math.round(p.y * 1e4) / 1e4,
+    ...(p.z !== undefined ? { z: Math.round(p.z * 1e4) / 1e4 } : {}),
+  });
   const face = <F extends { centers: { x: number; y: number }[]; colors: RGB[]; uniform?: number[] }>(f: F): F => ({
     ...f,
     uniform: f.uniform?.map((u) => Math.round(u * 100) / 100),
@@ -519,6 +579,7 @@ function roundInput(i: FrameInput): FrameInput {
     front: i.front && face(i.front),
     sides: i.sides.map(face),
     hands: i.hands.map((h) => h.map(pt)),
+    handedness: i.handedness,
     aspect: i.aspect,
     shift: i.shift && { dx: r2(i.shift.dx), dy: r2(i.shift.dy), rot: r2(i.shift.rot) },
   };

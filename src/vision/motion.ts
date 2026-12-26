@@ -260,6 +260,7 @@ const BONES = [
 export interface Pt {
   x: number;
   y: number;
+  z?: number;
 }
 
 function segDist(p: Pt, a: Pt, b: Pt): number {

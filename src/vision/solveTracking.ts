@@ -26,6 +26,8 @@ export interface FrameInput {
   sides: (FaceSample & { side: number })[];
   /** hand landmarks (21 per hand), raw frame fractions */
   hands: Pt[][];
+  /** each hand's side as the hand detector labels it ("Left" / "Right") */
+  handedness?: string[];
   /** frame width / height */
   aspect: number;
   /** how the face detector's best fit moved against the grid it held (see LiveView.shift) */
@@ -49,6 +51,8 @@ export interface SolveLog {
   up?: number;
   /** whether the camera faced the solver (turns are named from the camera's side, mirrored) */
   facing?: boolean;
+  /** a paced drill: when each move was called out (ms since the start), for learning what turns look like */
+  cues?: { move: string; t: number }[];
   /** for a test drill: its name and the moves really done (as the solver names them) */
   drill?: string;
   expected?: string[];

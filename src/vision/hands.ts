@@ -29,6 +29,7 @@ export function loadHandLandmarker(): Promise<HandLandmarker> {
 export interface Point {
   x: number;
   y: number;
+  z?: number;
 }
 
 /** A rectangle in normalized coordinates of the *displayed* (mirrored) video. */
@@ -75,7 +76,7 @@ export function readPalms(lm: HandLandmarker, video: HTMLVideoElement, now: numb
  * Palm centers (displayed, mirrored coordinates, sorted left to right) and every hand's 21
  * landmarks (raw, unmirrored frame fractions, like the face detector's), for masking fingers.
  */
-export function readHands(lm: HandLandmarker, video: HTMLVideoElement, now: number): { palms: Point[]; landmarks: Point[][] } {
+export function readHands(lm: HandLandmarker, video: HTMLVideoElement, now: number): { palms: Point[]; landmarks: Point[][]; handedness: string[] } {
   const res = lm.detectForVideo(video, now);
   const palms = res.landmarks
     .map((pts) => {
@@ -85,5 +86,10 @@ export function readHands(lm: HandLandmarker, video: HTMLVideoElement, now: numb
       return { x: 1 - x, y };
     })
     .sort((a, b) => a.x - b.x);
-  return { palms, landmarks: res.landmarks.map((pts) => pts.map((p) => ({ x: p.x, y: p.y }))) };
+  return {
+    palms,
+    // z: depth relative to the wrist (smaller = nearer the camera), which shows a wrist flick toward or away from it
+    landmarks: res.landmarks.map((pts) => pts.map((p) => ({ x: p.x, y: p.y, z: p.z }))),
+    handedness: (res.handedness ?? res.handednesses ?? []).map((c: { categoryName: string }[]) => c[0]?.categoryName ?? ""),
+  };
 }

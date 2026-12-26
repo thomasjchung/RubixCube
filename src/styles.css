@@ -118,3 +118,5 @@ label.check input { width: auto; }
 .drills { margin-top: 18px; }
 .drill-note { background: #1d1838; border: 1px solid var(--accent); border-radius: 10px; padding: 10px 14px; }
 .drill-score { background: #11161f; border: 1px solid var(--accent); border-radius: 10px; padding: 4px 16px 8px; margin-bottom: 12px; }
+.cue { text-align: center; font-size: 34px; min-height: 52px; margin: 6px 0; }
+.cue b { color: var(--accent); font-size: 46px; margin-right: 14px; }
